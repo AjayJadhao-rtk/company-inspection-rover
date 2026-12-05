@@ -99,7 +99,20 @@ class OccupancyGridSLAM:
             theta=self.pose.theta + omega * dt,
         )
 
-    def _score_pose(self, pose: Pose2D, angles: np.ndarray, ranges: np.ndarray) -> float:
+    def _build_score_field(self) -> np.ndarray:
+        """Create a smooth wall-likelihood field so sub-cell rounding never breaks matching."""
+        occ = np.clip(self.log_odds, 0.0, 4.0)
+        occ_blur = cv2.GaussianBlur(occ, (5, 5), 0.9)
+        free_pen = np.where(self.log_odds < -0.6, -1.2, 0.0).astype(np.float32)
+        return np.where(occ_blur > 0.15, occ_blur, free_pen)
+
+    def _score_pose(
+        self,
+        pose: Pose2D,
+        angles: np.ndarray,
+        ranges: np.ndarray,
+        score_field: Optional[np.ndarray] = None,
+    ) -> float:
         wx = pose.x + ranges * np.cos(pose.theta + angles)
         wy = pose.y + ranges * np.sin(pose.theta + angles)
         gx = np.rint(wx / self.resolution).astype(np.int32) + self.origin_cell
@@ -108,8 +121,8 @@ class OccupancyGridSLAM:
         valid = (gx >= 0) & (gx < self.size_cells) & (gy >= 0) & (gy < self.size_cells)
         if not np.any(valid):
             return -1e9
-        # Reward hitting occupied cells
-        return float(np.sum(np.maximum(self.log_odds[gy[valid], gx[valid]], 0.0)))
+        field = score_field if score_field is not None else self.log_odds
+        return float(np.sum(field[gy[valid], gx[valid]]))
 
     def _match_scan(
         self,
@@ -118,39 +131,51 @@ class OccupancyGridSLAM:
         ranges: np.ndarray,
         is_moving: bool,
     ) -> Pose2D:
+        # Stabilize initial map before allowing motion updates
         if self.scan_count < 4 or len(angles) == 0:
-            return prior
-        # Avoid drifting when stationary
-        if not is_moving and self.scan_count > 10:
             return self.pose
 
-        step = max(1, len(angles) // 100)
+        step = max(1, len(angles) // 110)
         a_sub = angles[::step]
         r_sub = ranges[::step]
+        field = self._build_score_field()
 
-        best_pose = prior
-        best_score = self._score_pose(prior, a_sub, r_sub)
+        stationary_score = self._score_pose(self.pose, a_sub, r_sub, field)
+        best_pose = self.pose
+        best_score = stationary_score
 
-        # Coarse-to-fine search
-        for dtheta in (-0.10, -0.05, 0.0, 0.05, 0.10):
-            cand_theta = prior.theta + dtheta
-            for dx in (-0.06, 0.0, 0.06):
-                for dy in (-0.06, 0.0, 0.06):
-                    cand = Pose2D(prior.x + dx, prior.y + dy, cand_theta)
-                    score = self._score_pose(cand, a_sub, r_sub)
+        # Search around both current stationary pose and motion prior
+        centers = [self.pose]
+        if is_moving:
+            centers.append(prior)
+
+        for center in centers:
+            for dtheta in (-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.20):
+                cand_theta = center.theta + dtheta
+                for dx in (-0.08, -0.04, 0.0, 0.04, 0.08):
+                    for dy in (-0.08, -0.04, 0.0, 0.04, 0.08):
+                        cand = Pose2D(center.x + dx, center.y + dy, cand_theta)
+                        score = self._score_pose(cand, a_sub, r_sub, field)
+                        if score > best_score:
+                            best_score = score
+                            best_pose = cand
+
+        # Fine local refinement around best match
+        refine_center = best_pose
+        for dtheta in (-0.03, -0.015, 0.0, 0.015, 0.03):
+            cand_theta = refine_center.theta + dtheta
+            for dx in (-0.02, 0.0, 0.02):
+                for dy in (-0.02, 0.0, 0.02):
+                    cand = Pose2D(refine_center.x + dx, refine_center.y + dy, cand_theta)
+                    score = self._score_pose(cand, a_sub, r_sub, field)
                     if score > best_score:
                         best_score = score
                         best_pose = cand
 
-        for dtheta in (-0.025, 0.0, 0.025):
-            cand_theta = best_pose.theta + dtheta
-            for dx in (-0.025, 0.0, 0.025):
-                for dy in (-0.025, 0.0, 0.025):
-                    cand = Pose2D(best_pose.x + dx, best_pose.y + dy, cand_theta)
-                    score = self._score_pose(cand, a_sub, r_sub)
-                    if score > best_score:
-                        best_score = score
-                        best_pose = cand
+        # Require meaningful LiDAR improvement over staying still (stops box-spin drift)
+        min_gain = max(1.5, 0.02 * len(a_sub))
+        if best_score <= stationary_score + min_gain:
+            return self.pose
 
         return best_pose
 
@@ -185,6 +210,10 @@ class OccupancyGridSLAM:
 
             prior = self._predict_motion(left_pwm, right_pwm, dt)
             pose = self._match_scan(prior, a_arr, r_arr, is_moving=is_moving)
+            actually_moved = (
+                math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) > 0.005
+                or abs(pose.theta - self.pose.theta) > 0.005
+            )
             self.pose = pose
             self.scan_count += 1
 
@@ -213,9 +242,9 @@ class OccupancyGridSLAM:
             hy_v = hy[in_bounds]
             free_mask[hy_v, hx_v] = 0
 
-            # Gentler updates when stationary to prevent noisy flicker
-            free_step = 0.28 if is_moving else 0.12
-            hit_step = 0.85 if is_moving else 0.35
+            # Only grow/update map strongly when LiDAR confirms actual physical movement
+            free_step = 0.28 if (actually_moved or self.scan_count <= 5) else 0.08
+            hit_step = 0.85 if (actually_moved or self.scan_count <= 5) else 0.20
 
             self.log_odds[free_mask == 1] -= free_step
             self.log_odds[hy_v, hx_v] += hit_step
