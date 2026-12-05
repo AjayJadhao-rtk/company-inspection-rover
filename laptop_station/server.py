@@ -100,7 +100,7 @@ class RoverStationState:
         self._patrol_pause_until = 0.0
         self.safety_enabled = True
         self.safety_stop = False
-        self.lidar_offset_deg = 0.0
+        self.lidar_offset_deg = 180.0
         self.min_front_m: Optional[float] = None
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
@@ -452,6 +452,8 @@ class RoverStationState:
                     self._ws = ws
                     self.pi_connected = True
                     log.info("Connected to Pi 3!")
+                    await ws.send(json.dumps({"type": "lidar_config", "angle_offset_deg": self.lidar_offset_deg}))
+                    await ws.send(json.dumps({"type": "safety", "enabled": self.safety_enabled}))
                     async for raw in ws:
                         msg = json.loads(raw)
                         if msg.get("type") != "telemetry":
@@ -473,6 +475,7 @@ class RoverStationState:
                             await self.send_drive_to_pi(self.target_motors[0], self.target_motors[1])
             except Exception as exc:
                 self.pi_connected = False
+                self.arduino_connected = False
                 self._ws = None
                 log.warning("Pi connection error (%s). Retrying in 2s...", exc)
                 await asyncio.sleep(2.0)

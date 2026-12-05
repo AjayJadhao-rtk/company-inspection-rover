@@ -339,7 +339,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lidar-port", type=str, default=None, help="YDLIDAR G2 serial port")
     parser.add_argument("--safety-stop", type=float, default=0.42, help="Front safety stop (meters)")
     parser.add_argument("--min-range", type=float, default=0.14, help="Ignore LiDAR hits closer than this (meters)")
-    parser.add_argument("--lidar-offset-deg", type=float, default=0.0, help="Rotate LiDAR 0-deg heading offset")
+    parser.add_argument("--lidar-offset-deg", type=float, default=180.0, help="Rotate LiDAR 0-deg heading offset")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated LiDAR/Arduino")
     return parser.parse_args()
 

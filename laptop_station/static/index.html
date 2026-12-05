@@ -105,7 +105,7 @@
       <input id="maintDist" type="text" value="1.0" title="Maintenance Standoff Distance (m)" style="max-width:52px;text-align:center;"/>
     </div>
     <div class="row">
-      <button id="lidarRotBtn" class="secondary" style="flex:1" onclick="rotateLidar()">LiDAR Front: 0&deg; (Rotate +90&deg;)</button>
+      <button id="lidarRotBtn" class="secondary" style="flex:1" onclick="rotateLidar()">LiDAR Front: 180&deg; (Rotate +90&deg;)</button>
     </div>
 
     <h2 style="margin-top:8px;">Company Inspection Report</h2>
@@ -121,7 +121,7 @@ let patrolMode = false;
 let behaviorMode = 'manual';
 let safetyOn = true;
 let dsOn = false;
-let lidarDeg = 0;
+let lidarDeg = 180;
 let activeKey = null;
 
 async function post(url, body) {

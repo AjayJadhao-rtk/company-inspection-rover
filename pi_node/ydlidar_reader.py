@@ -28,7 +28,7 @@ class YDLidarG2Reader:
         baudrate: int = 230400,
         scan_frequency: float = 10.0,
         min_range_m: float = 0.14,
-        angle_offset_deg: float = 0.0,
+        angle_offset_deg: float = 180.0,
         simulate: bool = False,
     ) -> None:
         self.port = port
