@@ -27,7 +27,7 @@ class YDLidarG2Reader:
         port: str = "/dev/ttyUSB0",
         baudrate: int = 230400,
         scan_frequency: float = 10.0,
-        min_range_m: float = 0.30,
+        min_range_m: float = 0.14,
         angle_offset_deg: float = 0.0,
         simulate: bool = False,
     ) -> None:
@@ -75,7 +75,7 @@ class YDLidarG2Reader:
             laser.setlidaropt(ydlidar.LidarPropMaxAngle, 180.0)
             laser.setlidaropt(ydlidar.LidarPropMinAngle, -180.0)
             laser.setlidaropt(ydlidar.LidarPropMaxRange, 16.0)
-            laser.setlidaropt(ydlidar.LidarPropMinRange, 0.28)
+            laser.setlidaropt(ydlidar.LidarPropMinRange, 0.12)
             laser.setlidaropt(ydlidar.LidarPropIntenstiy, False)
             laser.setlidaropt(ydlidar.LidarPropAutoReconnect, True)
 
@@ -151,14 +151,14 @@ class YDLidarG2Reader:
 
 def min_front_distance(
     scan: Optional[LidarScan],
-    half_angle_deg: float = 24.0,
+    half_angle_deg: float = 36.0,
     min_cluster_points: int = 4,
-    min_valid_m: float = 0.30,
+    min_valid_m: float = 0.14,
 ) -> Optional[float]:
     """
     Return reliable minimum distance (meters) in the front sector around 0 rad.
-    Requires at least `min_cluster_points` valid hits so single noisy specks
-    or chassis reflections below `min_valid_m` do not trigger phantom stops.
+    Requires at least `min_cluster_points` hits to reject 1-3 isolated wire specks,
+    while preserving close walls (0.14m - 0.35m) so the rover never goes blind near walls.
     """
     if scan is None or not scan.ranges:
         return None
@@ -167,7 +167,8 @@ def min_front_distance(
         r for a, r in zip(scan.angles, scan.ranges)
         if -half_rad <= a <= half_rad and r >= min_valid_m
     )
+    if not front_ranges:
+        return None
     if len(front_ranges) < min_cluster_points:
-        return front_ranges[0] if len(front_ranges) > 0 and front_ranges[0] >= 0.45 else None
-    # Use 3rd closest point to reject isolated 1-2 point outliers
-    return front_ranges[2]
+        return front_ranges[0] if front_ranges[0] >= 0.45 else None
+    return front_ranges[3]

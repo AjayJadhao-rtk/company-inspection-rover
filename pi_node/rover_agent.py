@@ -152,13 +152,13 @@ class RoverAgent:
         left, right = self.target_left, self.target_right
         front_dist = min_front_distance(scan, min_valid_m=self.lidar.min_range_m)
 
-        # Block forward motion only if safety brake is enabled and real obstacle < safety_stop_m
+        # Block any forward/curve-forward motion if safety brake enabled and obstacle < safety_stop_m
+        moving_forward = (left + right) > 20 and min(left, right) >= 0
         if (
             self.safety_enabled
             and front_dist is not None
             and front_dist < self.safety_stop_m
-            and left > 0
-            and right > 0
+            and moving_forward
         ):
             left, right = 0, 0
             self.safety_triggered = True
@@ -337,8 +337,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="WebSocket server port")
     parser.add_argument("--arduino-port", type=str, default=None, help="Arduino Mega serial port")
     parser.add_argument("--lidar-port", type=str, default=None, help="YDLIDAR G2 serial port")
-    parser.add_argument("--safety-stop", type=float, default=0.35, help="Front safety stop (meters)")
-    parser.add_argument("--min-range", type=float, default=0.30, help="Ignore LiDAR hits closer than this (meters)")
+    parser.add_argument("--safety-stop", type=float, default=0.42, help="Front safety stop (meters)")
+    parser.add_argument("--min-range", type=float, default=0.14, help="Ignore LiDAR hits closer than this (meters)")
     parser.add_argument("--lidar-offset-deg", type=float, default=0.0, help="Rotate LiDAR 0-deg heading offset")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated LiDAR/Arduino")
     return parser.parse_args()

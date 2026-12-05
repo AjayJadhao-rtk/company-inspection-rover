@@ -80,6 +80,10 @@ class ModeReq(BaseModel):
     maintain_dist_m: Optional[float] = None
 
 
+class LidarOffsetReq(BaseModel):
+    angle_offset_deg: float
+
+
 class RoverStationState:
     def __init__(self, pi_url: str, camera_url: str, simulate: bool) -> None:
         self.pi_url = pi_url
@@ -96,6 +100,7 @@ class RoverStationState:
         self._patrol_pause_until = 0.0
         self.safety_enabled = True
         self.safety_stop = False
+        self.lidar_offset_deg = 0.0
         self.min_front_m: Optional[float] = None
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
@@ -137,61 +142,70 @@ class RoverStationState:
         return 1 if left_score >= right_score else -1
 
     def compute_auto_drive(self, angles: List[float], ranges: List[float]) -> Tuple[int, int]:
-        """Frontier Exploration + Costmap A* + Pure Pursuit with local safety shield."""
+        """Frontier Exploration + Costmap A* + Pure Pursuit with wide local safety shield."""
         if not angles or not ranges:
             return (0, 0)
 
         front, left_wide, right_wide, left_diag, right_diag = [], [], [], [], []
         for a, r in zip(angles, ranges):
-            if r <= 0.28:
+            if r < 0.14:
                 continue
             deg = math.degrees(a)
-            if -26.0 <= deg <= 26.0:
+            if -38.0 <= deg <= 38.0:
                 front.append(r)
-            if 26.0 < deg <= 125.0:
+            if 38.0 < deg <= 130.0:
                 left_wide.append(r)
-            if -125.0 <= deg < -26.0:
+            if -130.0 <= deg < -38.0:
                 right_wide.append(r)
-            if 20.0 < deg <= 65.0:
+            if 30.0 < deg <= 72.0:
                 left_diag.append(r)
-            if -65.0 <= deg < -20.0:
+            if -72.0 <= deg < -30.0:
                 right_diag.append(r)
 
-        min_f = min(front) if front else 4.0
-        avg_l = sum(left_wide) / len(left_wide) if left_wide else 1.2
-        avg_r = sum(right_wide) / len(right_wide) if right_wide else 1.2
-        min_ld = min(left_diag) if left_diag else 2.5
-        min_rd = min(right_diag) if right_diag else 2.5
+        front.sort()
+        # Use 4th closest point to ignore isolated 1-3 point noise specks while catching walls >= 0.14m
+        min_f = front[3] if len(front) >= 4 else (front[0] if front else 0.0)
+        avg_l = sum(left_wide) / len(left_wide) if left_wide else 1.0
+        avg_r = sum(right_wide) / len(right_wide) if right_wide else 1.0
+        left_diag.sort()
+        right_diag.sort()
+        min_ld = left_diag[2] if len(left_diag) >= 3 else (left_diag[0] if left_diag else 2.5)
+        min_rd = right_diag[2] if len(right_diag) >= 3 else (right_diag[0] if right_diag else 2.5)
 
         now = time.time()
 
-        # Local reactive safety shield (prevents dynamic collisions)
+        # Local reactive safety shield (wide margins so rover never strikes walls/corners)
         if self._auto_state == "BACKING":
             if now < self._auto_state_until:
-                return (-155, -155)
+                return (-150, -150)
             self._auto_state = "TURNING"
             self._auto_turn_dir = self._choose_turn_dir(avg_l, avg_r)
             self._auto_state_start = now
-            self._auto_state_until = now + 0.60
+            self._auto_state_until = now + 0.65
 
         if self._auto_state == "TURNING":
             elapsed = now - self._auto_state_start
-            if (now < self._auto_state_until or min_f < 0.72) and elapsed < 2.6:
+            if (now < self._auto_state_until or min_f < 0.90) and elapsed < 2.8:
                 return (-150, 150) if self._auto_turn_dir > 0 else (150, -150)
             self._auto_state = "FORWARD"
             self._last_plan_ts = 0.0  # force replan after clearing obstacle
 
-        if min_f < 0.36:
+        if min_f < 0.45:
             self._auto_state = "BACKING"
             self._auto_state_start = now
-            self._auto_state_until = now + 0.60
-            return (-155, -155)
+            self._auto_state_until = now + 0.65
+            return (-150, -150)
 
-        if min_f < 0.52:
+        if min_f < 0.72 or min_ld < 0.42 or min_rd < 0.42:
             self._auto_state = "TURNING"
-            self._auto_turn_dir = self._choose_turn_dir(avg_l, avg_r)
+            if min_ld < 0.42 and min_rd >= 0.42:
+                self._auto_turn_dir = -1  # obstacle on front-left -> turn right
+            elif min_rd < 0.42 and min_ld >= 0.42:
+                self._auto_turn_dir = 1   # obstacle on front-right -> turn left
+            else:
+                self._auto_turn_dir = self._choose_turn_dir(avg_l, avg_r)
             self._auto_state_start = now
-            self._auto_state_until = now + 0.50
+            self._auto_state_until = now + 0.55
             return (-150, 150) if self._auto_turn_dir > 0 else (150, -150)
 
         # Frontier + Costmap A* replanning
@@ -209,21 +223,21 @@ class RoverStationState:
 
         if self._planned_path:
             (left, right), lookahead = self.planner.pure_pursuit_drive(
-                pose.x, pose.y, pose.theta, self._planned_path, base_pwm=165
+                pose.x, pose.y, pose.theta, self._planned_path, base_pwm=145
             )
             self.slam.set_plan_overlay(self._planned_path, self._frontier_goal, lookahead)
             return (left, right)
 
         self.slam.set_plan_overlay([], None, None)
 
-        # Fallback smooth forward wall-centering when initial map has < 4 scans
-        base = 165
+        # Fallback smooth forward wall-centering
+        base = 145
         steer = 0
-        if min_ld < 0.55:
-            steer -= int((0.55 - min_ld) * 130)
-        if min_rd < 0.55:
-            steer += int((0.55 - min_rd) * 130)
-        steer = max(-55, min(55, steer))
+        if min_ld < 0.65:
+            steer -= int((0.65 - min_ld) * 120)
+        if min_rd < 0.65:
+            steer += int((0.65 - min_rd) * 120)
+        steer = max(-50, min(50, steer))
         return (base - steer, base + steer)
 
     def _sim_room_scan(self) -> Tuple[List[float], List[float]]:
@@ -288,8 +302,8 @@ class RoverStationState:
     def _process_scan(self, angles: List[float], ranges: List[float], left: int, right: int, ts: float) -> None:
         self.latest_angles = angles
         self.latest_ranges = ranges
-        front = sorted(r for a, r in zip(angles, ranges) if -0.42 <= a <= 0.42 and r >= 0.30)
-        self.min_front_m = front[2] if len(front) >= 4 else (front[0] if front and front[0] >= 0.45 else None)
+        front = sorted(r for a, r in zip(angles, ranges) if -0.63 <= a <= 0.63 and r >= 0.14)
+        self.min_front_m = front[3] if len(front) >= 4 else (front[0] if front and front[0] >= 0.45 else None)
         if self.min_front_m is not None:
             if self.min_clearance_seen_m is None or self.min_front_m < self.min_clearance_seen_m:
                 self.min_clearance_seen_m = self.min_front_m
@@ -513,6 +527,7 @@ def api_status() -> JSONResponse:
         "patrol_remaining_s": max(0, int(state.patrol_end_ts - time.time())) if state.patrol_active else 0,
         "safety_enabled": state.safety_enabled,
         "safety_stop": state.safety_stop,
+        "lidar_offset_deg": state.lidar_offset_deg,
         "dataset_capture": state.inspector.capture_dataset,
         "dataset_count": state.inspector.dataset_count,
         "min_front_m": round(state.min_front_m, 2) if state.min_front_m is not None else None,
@@ -636,6 +651,18 @@ async def api_safety(req: SafetyReq) -> Dict[str, object]:
         except Exception:
             pass
     return {"ok": True, "safety_enabled": state.safety_enabled}
+
+
+@app.post("/api/lidar_offset")
+async def api_lidar_offset(req: LidarOffsetReq) -> Dict[str, object]:
+    assert state is not None
+    state.lidar_offset_deg = float(req.angle_offset_deg) % 360.0
+    if state._ws is not None:
+        try:
+            await state._ws.send(json.dumps({"type": "lidar_config", "angle_offset_deg": state.lidar_offset_deg}))
+        except Exception:
+            pass
+    return {"ok": True, "lidar_offset_deg": state.lidar_offset_deg}
 
 
 @app.post("/api/dataset")

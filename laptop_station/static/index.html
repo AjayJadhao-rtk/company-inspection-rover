@@ -104,6 +104,9 @@
       <button id="maintainBtn" class="secondary" style="flex:1" onclick="toggleBehavior('maintain')">Maintain Dist: OFF</button>
       <input id="maintDist" type="text" value="1.0" title="Maintenance Standoff Distance (m)" style="max-width:52px;text-align:center;"/>
     </div>
+    <div class="row">
+      <button id="lidarRotBtn" class="secondary" style="flex:1" onclick="rotateLidar()">LiDAR Front: 0&deg; (Rotate +90&deg;)</button>
+    </div>
 
     <h2 style="margin-top:8px;">Company Inspection Report</h2>
     <input id="compName" type="text" value="Company Facility Inspection"/>
@@ -118,6 +121,7 @@ let patrolMode = false;
 let behaviorMode = 'manual';
 let safetyOn = true;
 let dsOn = false;
+let lidarDeg = 0;
 let activeKey = null;
 
 async function post(url, body) {
@@ -161,6 +165,12 @@ async function toggleBehavior(mode) {
   const dist = parseFloat(document.getElementById('maintDist').value) || 1.0;
   const res = await post('/api/mode', {mode: next, maintain_dist_m: dist});
   behaviorMode = res.behavior_mode;
+}
+
+async function rotateLidar() {
+  const next = (lidarDeg + 90) % 360;
+  const res = await post('/api/lidar_offset', {angle_offset_deg: next});
+  lidarDeg = res.lidar_offset_deg;
 }
 
 async function setCamera() {
@@ -254,6 +264,9 @@ setInterval(async () => {
     const mBtn = document.getElementById('maintainBtn');
     mBtn.textContent = `Maintain ${s.maintain_dist_m || 1.0}m: ` + (behaviorMode === 'maintain' ? 'ON' : 'OFF');
     mBtn.className = behaviorMode === 'maintain' ? 'success' : 'secondary';
+
+    lidarDeg = Math.round(s.lidar_offset_deg || 0);
+    document.getElementById('lidarRotBtn').textContent = `LiDAR Front: ${lidarDeg}\u00B0 (Rotate +90\u00B0)`;
 
     if (s.last_report) {
       document.getElementById('reportLink').innerHTML =
