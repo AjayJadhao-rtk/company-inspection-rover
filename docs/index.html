@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Company Inspection Rover — Remote Web Portal</title>
+<style>
+  :root {
+    --bg: #0b1120; --panel: #111827; --border: #1f2937;
+    --text: #e5e7eb; --muted: #9ca3af; --accent: #3b82f6; --green: #10b981; --red: #ef4444; --orange: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1f2937; }
+  .ok { background: rgba(16,185,129,0.2); color: #34d399; }
+  .warn { background: rgba(239,68,68,0.2); color: #f87171; }
+  .bar { display: flex; gap: 8px; padding: 10px 14px; background: #0f172a; border-bottom: 1px solid var(--border); align-items: center; flex-wrap: wrap; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1.1fr 1.1fr 0.9fr; gap: 14px; padding: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .card h2 { margin: 0; font-size: 14px; color: #cbd5e1; text-transform: uppercase; letter-spacing: 0.04em; }
+  .feed { width: 100%; border-radius: 8px; background: #030712; border: 1px solid var(--border); aspect-ratio: 1 / 1; object-fit: contain; }
+  .cam-feed { aspect-ratio: 16 / 9; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  input[type=text] { flex: 1; background: #0f172a; border: 1px solid #334155; color: var(--text); padding: 7px 10px; border-radius: 6px; font-size: 13px; min-width: 120px; }
+  button { background: var(--accent); color: #fff; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  button.secondary { background: #334155; }
+  button.success { background: var(--green); color: #052e16; }
+  button.danger { background: var(--red); }
+  .dpad { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; justify-content: center; margin: 4px 0; }
+  .dpad button { height: 48px; font-size: 14px; }
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; font-size: 13px; }
+  .stat { background: #0f172a; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
+  .stat span { display: block; color: var(--muted); font-size: 11px; }
+  .events { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .ev { background: #0f172a; border-left: 3px solid var(--accent); padding: 7px 10px; border-radius: 4px; font-size: 12px; }
+  .ev.Person { border-left-color: var(--orange); }
+  .ev.Machine { border-left-color: var(--green); }
+  .ev.Safety { border-left-color: var(--red); }
+  @media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Company Inspection Rover &mdash; Web Portal</h1>
+  <div class="pills">
+    <span id="srvPill" class="pill warn">Base Station: Offline</span>
+    <span id="piPill" class="pill warn">Pi 3: Disconnected</span>
+    <span id="ardPill" class="pill warn">Arduino Mega: Offline</span>
+    <span id="safePill" class="pill">Front: --</span>
+  </div>
+</header>
+
+<div class="bar">
+  <strong>Base Station URL:</strong>
+  <input id="baseUrl" type="text" placeholder="http://10.207.239.131:8000 or https://xxxx.trycloudflare.com"/>
+  <button onclick="applyBaseUrl()">Connect Portal</button>
+  <span style="color:#94a3b8;font-size:12px;">Use your laptop LAN IP on same Wi-Fi, or an HTTPS tunnel URL from another network.</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>2D LiDAR SLAM Floorplan</h2>
+    <img id="mapImg" class="feed" alt="2D Map"/>
+    <div class="stats">
+      <div class="stat"><span>Rover Pose (X, Y, &theta;)</span><strong id="poseTxt">0.00, 0.00, 0&deg;</strong></div>
+      <div class="stat"><span>Mapped Area / Scans</span><strong id="areaTxt">0.0 m&sup2; / 0</strong></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Mobile Phone Inspection Feed</h2>
+    <img id="camImg" class="feed cam-feed" alt="Camera Stream"/>
+    <div class="row">
+      <input id="camUrl" type="text" placeholder="http://10.207.239.215:8080/video"/>
+      <button onclick="setCamera()">Set Cam</button>
+    </div>
+    <div class="row">
+      <input id="piUrl" type="text" placeholder="ws://10.207.239.168:8765"/>
+      <button class="secondary" onclick="setPi()">Connect Pi</button>
+    </div>
+    <h2>Inspection Log</h2>
+    <div id="events" class="events"></div>
+  </div>
+
+  <div class="card">
+    <h2>Rover Controls (WASD / Arrows)</h2>
+    <div class="dpad">
+      <div></div>
+      <button onmousedown="drive(180,180)" onmouseup="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()">FWD</button>
+      <div></div>
+      <button onmousedown="drive(-160,160)" onmouseup="stopRover()" ontouchstart="drive(-160,160)" ontouchend="stopRover()">LEFT</button>
+      <button class="danger" onclick="stopRover()">STOP</button>
+      <button onmousedown="drive(160,-160)" onmouseup="stopRover()" ontouchstart="drive(160,-160)" ontouchend="stopRover()">RIGHT</button>
+      <div></div>
+      <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()">REV</button>
+      <div></div>
+    </div>
+    <div class="row">
+      <button id="autoBtn" class="secondary" style="flex:1" onclick="toggleAuto()">Auto-Explore: OFF</button>
+      <button id="safetyBtn" class="success" onclick="toggleSafety()">Safety Brake: ON</button>
+      <button class="secondary" onclick="resetMission()">Reset</button>
+    </div>
+    <div class="row">
+      <button id="patrolBtn" style="flex:1" onclick="togglePatrol()">Start Autonomous Patrol (90s)</button>
+      <button id="dsBtn" class="secondary" onclick="toggleDataset()">Training Capture: OFF</button>
+    </div>
+    <div class="row">
+      <button id="followBtn" class="secondary" style="flex:1" onclick="toggleBehavior('follow')">Follow Person: OFF</button>
+      <button id="maintainBtn" class="secondary" style="flex:1" onclick="toggleBehavior('maintain')">Maintain Dist: OFF</button>
+      <input id="maintDist" type="text" value="1.0" style="max-width:52px;text-align:center;"/>
+    </div>
+
+    <h2 style="margin-top:8px;">Company Inspection Report</h2>
+    <input id="compName" type="text" value="Company Facility Inspection"/>
+    <button class="success" onclick="generateReport()">Generate Inspection Report</button>
+    <div id="reportLink" style="font-size:13px;"></div>
+  </div>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+let BASE = (params.get('server') || localStorage.getItem('rover_base_url') || 'http://10.207.239.131:8000').replace(/\/+$/, '');
+document.getElementById('baseUrl').value = BASE;
+
+let autoMode = false, patrolMode = false, behaviorMode = 'manual', safetyOn = true, dsOn = false, activeKey = null;
+
+function applyBaseUrl() {
+  BASE = (document.getElementById('baseUrl').value || '').trim().replace(/\/+$/, '');
+  localStorage.setItem('rover_base_url', BASE);
+  document.getElementById('camImg').src = BASE + '/api/camera.mjpg';
+}
+
+document.getElementById('camImg').src = BASE + '/api/camera.mjpg';
+
+async function post(path, body) {
+  const res = await fetch(BASE + path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  return res.json();
+}
+
+function drive(left, right) { post('/api/drive', {left, right}); }
+function stopRover() { post('/api/drive', {left: 0, right: 0}); }
+async function toggleAuto() { await post('/api/auto', {enabled: !autoMode}); }
+async function toggleSafety() { await post('/api/safety', {enabled: !safetyOn}); }
+async function togglePatrol() {
+  const name = document.getElementById('compName').value || 'Company Facility Inspection';
+  await post('/api/patrol', {enabled: !patrolMode, duration_sec: 90, company_name: name});
+}
+async function toggleDataset() { await post('/api/dataset', {enabled: !dsOn}); }
+async function toggleBehavior(mode) {
+  const next = (behaviorMode === mode) ? 'manual' : mode;
+  const dist = parseFloat(document.getElementById('maintDist').value) || 1.0;
+  await post('/api/mode', {mode: next, maintain_dist_m: dist});
+}
+async function setCamera() { await post('/api/camera', {camera_url: document.getElementById('camUrl').value}); }
+async function setPi() { await post('/api/pi', {pi_url: document.getElementById('piUrl').value}); }
+async function resetMission() { await post('/api/reset', {}); }
+async function generateReport() {
+  const name = document.getElementById('compName').value || 'Company Facility Inspection';
+  const res = await post('/api/report', {company_name: name});
+  if (res.url) {
+    document.getElementById('reportLink').innerHTML =
+      `Report ready: <a href="${BASE}${res.url}" target="_blank" style="color:#60a5fa;font-weight:600;">Open ${res.filename}</a>`;
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (document.activeElement.tagName === 'INPUT') return;
+  if (activeKey === e.key) return;
+  activeKey = e.key;
+  if (e.key === 'w' || e.key === 'ArrowUp') drive(180, 180);
+  else if (e.key === 's' || e.key === 'ArrowDown') drive(-170, -170);
+  else if (e.key === 'a' || e.key === 'ArrowLeft') drive(-160, 160);
+  else if (e.key === 'd' || e.key === 'ArrowRight') drive(160, -160);
+  else if (e.key === ' ') stopRover();
+});
+document.addEventListener('keyup', (e) => {
+  if (document.activeElement.tagName === 'INPUT') return;
+  if (['w','a','s','d','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
+    activeKey = null;
+    stopRover();
+  }
+});
+
+setInterval(() => {
+  if (BASE) document.getElementById('mapImg').src = BASE + '/api/map.png?t=' + Date.now();
+}, 400);
+
+setInterval(async () => {
+  const srvPill = document.getElementById('srvPill');
+  try {
+    const s = await (await fetch(BASE + '/api/status')).json();
+    srvPill.textContent = 'Base Station: Connected';
+    srvPill.className = 'pill ok';
+
+    const piPill = document.getElementById('piPill');
+    piPill.textContent = s.pi_connected ? 'Pi 3: Connected' : 'Pi 3: Disconnected';
+    piPill.className = 'pill ' + (s.pi_connected ? 'ok' : 'warn');
+
+    const ardPill = document.getElementById('ardPill');
+    ardPill.textContent = s.arduino_connected ? 'Arduino Mega: Ready' : 'Arduino Mega: Offline';
+    ardPill.className = 'pill ' + (s.arduino_connected ? 'ok' : 'warn');
+
+    const safePill = document.getElementById('safePill');
+    safePill.textContent = 'Front: ' + (s.min_front_m !== null ? s.min_front_m + ' m' : '--') + (s.safety_stop ? ' (STOP!)' : '');
+    safePill.className = 'pill ' + (s.safety_stop ? 'warn' : 'ok');
+
+    document.getElementById('poseTxt').textContent = `${s.pose.x}, ${s.pose.y}, ${s.pose.theta_deg}\u00B0`;
+    document.getElementById('areaTxt').textContent = `${s.area_m2} m\u00B2 / ${s.scan_count}`;
+
+    autoMode = s.auto_explore;
+    document.getElementById('autoBtn').textContent = 'Auto-Explore: ' + (autoMode ? 'ON' : 'OFF');
+    document.getElementById('autoBtn').className = autoMode ? 'success' : 'secondary';
+
+    safetyOn = s.safety_enabled;
+    document.getElementById('safetyBtn').textContent = 'Safety Brake: ' + (safetyOn ? 'ON' : 'OFF');
+    document.getElementById('safetyBtn').className = safetyOn ? 'success' : 'danger';
+
+    patrolMode = s.patrol_active;
+    document.getElementById('patrolBtn').textContent = patrolMode ? `Stop Patrol (${s.patrol_remaining_s}s)` : 'Start Autonomous Patrol (90s)';
+    document.getElementById('patrolBtn').className = patrolMode ? 'danger' : '';
+
+    dsOn = s.dataset_capture;
+    document.getElementById('dsBtn').textContent = `Training Capture: ${dsOn ? 'ON' : 'OFF'} (${s.dataset_count || 0})`;
+    document.getElementById('dsBtn').className = dsOn ? 'success' : 'secondary';
+
+    behaviorMode = s.behavior_mode || 'manual';
+    document.getElementById('followBtn').textContent = 'Follow Person: ' + (behaviorMode === 'follow' ? 'ON' : 'OFF');
+    document.getElementById('followBtn').className = behaviorMode === 'follow' ? 'success' : 'secondary';
+    document.getElementById('maintainBtn').textContent = `Maintain ${s.maintain_dist_m || 1.0}m: ` + (behaviorMode === 'maintain' ? 'ON' : 'OFF');
+    document.getElementById('maintainBtn').className = behaviorMode === 'maintain' ? 'success' : 'secondary';
+
+    if (s.last_report) {
+      document.getElementById('reportLink').innerHTML =
+        `Latest report: <a href="${BASE}/reports/${s.last_report}" target="_blank" style="color:#60a5fa;font-weight:600;">Open ${s.last_report}</a>`;
+    }
+    document.getElementById('events').innerHTML = s.events.map(ev =>
+      `<div class="ev ${ev.category.split(' ')[0]}"><strong>${ev.category}</strong>: ${ev.label} @ (${ev.pose_x}, ${ev.pose_y})m <span style="color:#94a3b8">${ev.timestamp}</span></div>`
+    ).join('');
+  } catch (_) {
+    srvPill.textContent = 'Base Station: Offline';
+    srvPill.className = 'pill warn';
+  }
+}, 500);
+</script>
+</body>
+</html>

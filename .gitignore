@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+laptop_station/reports/
+laptop_station/training_dataset/
+laptop_station/models/*.pt
+laptop_station/models/*.onnx
+*.log
