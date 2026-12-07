@@ -29,19 +29,23 @@ log = logging.getLogger("rover_agent")
 
 
 def _probe_is_heltec_lora(dev: str) -> bool:
-    """Distinguish Heltec ESP32 LoRa (CP2102) from YDLIDAR G2 (CP2102) without resetting ESP32."""
+    """Distinguish Heltec ESP32 LoRa (CP2102) from YDLIDAR G2 (CP2102)."""
     ser = serial.Serial()
     ser.port = dev
     ser.baudrate = 115200
-    ser.timeout = 0.25
+    ser.timeout = 0.2
     ser.dtr = False
     ser.rts = False
     try:
         ser.open()
         ser.reset_input_buffer()
         ser.write(b"P\n")
-        deadline = time.time() + 0.30
-        while time.time() < deadline:
+        sent_second_ping = False
+        start = time.time()
+        while time.time() - start < 1.6:
+            if not sent_second_ping and (time.time() - start) > 0.9:
+                ser.write(b"P\n")
+                sent_second_ping = True
             line = ser.readline().decode(errors="ignore").strip()
             if "ROVER_LORA" in line:
                 return True
@@ -429,10 +433,9 @@ class RoverAgent:
         if self.simulate or self._hotplug_in_progress:
             return
         now = time.time()
-        if now - self._last_hotplug_ts < 3.0:
+        min_gap = 8.0 if (self.arduino.connected and self.lidar.is_running) else 3.0
+        if now - self._last_hotplug_ts < min_gap:
             return
-        if self.arduino.connected and self.lidar.is_running and (self.lora.connected or not self.lora_port_override):
-            pass  # still check below if lora port hotplugged
         self._last_hotplug_ts = now
         self._hotplug_in_progress = True
         try:
@@ -444,7 +447,7 @@ class RoverAgent:
             if self.lora.connected and self.lora.port:
                 used_ports.add(self.lora.port)
 
-            auto_arduino, auto_lidar, auto_lora = detect_ports(exclude_ports=used_ports)
+            auto_arduino, auto_lidar, auto_lora = await asyncio.to_thread(detect_ports, used_ports)
             if not self.arduino.connected:
                 a_port = self.arduino_port_override or auto_arduino
                 if a_port and os.path.exists(a_port):
