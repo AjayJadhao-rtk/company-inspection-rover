@@ -36,7 +36,8 @@ Designed for industrial/company walkthroughs: maps the facility in real time, av
   - USB Port 3 *(optional)* → **Heltec ESP32 LoRa OLED #1** (`heltec_lora/rover_lora_node/rover_lora_node.ino`)
   - Power Pi from a dedicated **5V 2.5A+ power bank / charger** with a short, thick USB cable (never power from a laptop USB port or L298N 5V pin).
 - **2× Heltec ESP32 LoRa OLED (Telemetry OLED + Long-Range E-Stop Backup):**
-  - Install **RadioLib** and **U8g2** in Arduino IDE; set `#define HELTEC_V3` (or `#define HELTEC_V2`) and `#define LORA_FREQ_MHZ 433.0` (or `866.0` matching your antenna).
+  - Install **RadioLib** and **U8g2** in Arduino IDE; default configuration targets **Heltec WiFi LoRa 32 V1 (`HELTEC_V1_SX1276`, 866.0 MHz)** *(switchable to V2/V3 if needed)*.
+  - **Attach the LoRa antenna to BOTH boards before powering on.**
   - Flash `heltec_lora/rover_lora_node/rover_lora_node.ino` to Module #1 (plug into Pi USB).
   - Flash `heltec_lora/base_lora_gateway/base_lora_gateway.ino` to Module #2 (plug into Laptop USB, or pass `--lora-port COMx` to `server.py`). Pressing `PRG` button on Module #2 or clicking **LoRa E-STOP** halts the rover immediately.
 - **Smartphone Camera:** Mount on rover, install **IP Webcam** (Android), connect to the same **2.4 GHz WPA2** hotspot, and tap **Start server** (`http://<PHONE_IP>:8080/video`).

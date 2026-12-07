@@ -7,13 +7,16 @@
  *   2. U8g2 (by olikraus)
  *
  * BOARD SELECTION:
+ *   Configured for Heltec WiFi LoRa 32 V1 (ESP32 + SX1276).
  *   Uncomment ONLY ONE board macro below matching your hardware:
  */
-#define HELTEC_V3
-// #define HELTEC_V2
+#define HELTEC_V1_SX1276
+// #define HELTEC_V2_SX1278
+// #define HELTEC_V3
 
-// Set frequency matching your module sticker / antenna (India: 433.0 or 866.0 MHz):
-#define LORA_FREQ_MHZ 433.0
+// IMPORTANT: Always attach the LoRa antenna before powering/transmitting!
+// SX1276 frequency: 866.0 (India IN865), 868.0 (EU), or 915.0 (US) MHz:
+#define LORA_FREQ_MHZ 866.0
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -34,6 +37,19 @@
   #define LORA_RST    12
   #define LORA_BUSY   13
   SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
+#elif defined(HELTEC_V1_SX1276)
+  #define VEXT_PIN    21
+  #define OLED_SDA     4
+  #define OLED_SCL    15
+  #define OLED_RST    16
+  #define LORA_SCK     5
+  #define LORA_MISO   19
+  #define LORA_MOSI   27
+  #define LORA_NSS    18
+  #define LORA_DIO0   26
+  #define LORA_DIO1   33
+  #define LORA_RST    14
+  SX1276 radio = new Module(LORA_NSS, LORA_DIO0, LORA_RST, LORA_DIO1);
 #else
   #define VEXT_PIN    21
   #define OLED_SDA     4
