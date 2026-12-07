@@ -69,10 +69,21 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, OLED_RST, OLED_SCL, OLED_SDA);
 const int BTN_PRG = 0;
 
 bool radioReady = false;
+volatile bool rxDone = false;
+volatile bool txBusy = false;
 String usbBuffer = "";
 unsigned long lastRxMs = 0;
 unsigned long lastOledMs = 0;
 unsigned long estopSentUntil = 0;
+
+#if defined(ESP8266) || defined(ESP32)
+  ICACHE_RAM_ATTR
+#endif
+void onRadioIrq(void) {
+  if (!txBusy) {
+    rxDone = true;
+  }
+}
 
 String frontTxt = "--";
 String ultraTxt = "--";
@@ -139,10 +150,13 @@ void drawOled() {
 
 void sendLoRaCommand(const String &cmd) {
   if (!radioReady) return;
+  txBusy = true;
   for (int i = 0; i < 2; i++) {
     radio.transmit(cmd);
     delay(15);
   }
+  txBusy = false;
+  rxDone = false;
   radio.startReceive();
   if (cmd == "CMD,STOP") {
     estopSentUntil = millis() + 2000;
@@ -161,10 +175,29 @@ void setup() {
   drawOled();
 
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
+#if defined(RADIOLIB_VERSION_MAJOR) && (RADIOLIB_VERSION_MAJOR >= 8)
+  ConfigLoRa_t config;
+  config.frequency = RADIOLIB_UNIT_MEGA_FLT(LORA_FREQ_MHZ);
+  config.bandwidth = RADIOLIB_UNIT_KILO(125);
+  config.spreadingFactor = 9;
+  config.codingRate = 7;
+  config.syncWord = RADIOLIB_LORA_SYNC_WORD_PRIVATE;
+  config.power = 17;
+  config.preambleLength = 8;
+  int state = radio.begin(config);
+#else
   int state = radio.begin(LORA_FREQ_MHZ, 125.0, 9, 7);
+  if (state == RADIOLIB_ERR_NONE) {
+    radio.setOutputPower(17);
+  }
+#endif
   radioReady = (state == RADIOLIB_ERR_NONE);
   if (radioReady) {
-    radio.setOutputPower(17);
+#if defined(RADIOLIB_VERSION_MAJOR) && (RADIOLIB_VERSION_MAJOR >= 8)
+    radio.setIrqAction(onRadioIrq, true);
+#else
+    radio.setDio0Action(onRadioIrq, RISING);
+#endif
     radio.startReceive();
   }
   Serial.println(radioReady ? "BASE_LORA_READY" : "BASE_LORA_ERR");
@@ -195,10 +228,11 @@ void loop() {
     }
   }
 
-  // 3. Receive LoRa telemetry packets from Rover Node
-  if (radioReady) {
+  // 3. Receive LoRa telemetry packets from Rover Node (interrupt-driven)
+  if (radioReady && rxDone) {
+    rxDone = false;
     String rx = "";
-    int st = radio.receive(rx, 25);
+    int st = radio.readData(rx);
     if (st == RADIOLIB_ERR_NONE && rx.length() > 0) {
       lastRssi = radio.getRSSI();
       lastSnr = radio.getSNR();
@@ -213,8 +247,8 @@ void loop() {
       Serial.print(lastSnr, 1);
       Serial.print(",");
       Serial.println(rx);
-      radio.startReceive();
     }
+    radio.startReceive();
   }
 
   if (millis() - lastOledMs >= 250) {

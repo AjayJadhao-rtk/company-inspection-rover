@@ -69,11 +69,22 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, OLED_RST, OLED_SCL, OLED_SDA);
 const int BTN_PRG = 0;
 
 bool radioReady = false;
+volatile bool rxDone = false;
+volatile bool txBusy = false;
 String piBuffer = "";
 String lastStat = "STAT,-1.0,-1.0,NA,0,0,0";
 unsigned long lastTxMs = 0;
 unsigned long lastOledMs = 0;
 unsigned long estopFlashUntil = 0;
+
+#if defined(ESP8266) || defined(ESP32)
+  ICACHE_RAM_ATTR
+#endif
+void onRadioIrq(void) {
+  if (!txBusy) {
+    rxDone = true;
+  }
+}
 
 String frontTxt = "--";
 String ultraTxt = "--";
@@ -141,10 +152,29 @@ void setup() {
   drawOled();
 
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
+#if defined(RADIOLIB_VERSION_MAJOR) && (RADIOLIB_VERSION_MAJOR >= 8)
+  ConfigLoRa_t config;
+  config.frequency = RADIOLIB_UNIT_MEGA_FLT(LORA_FREQ_MHZ);
+  config.bandwidth = RADIOLIB_UNIT_KILO(125);
+  config.spreadingFactor = 9;
+  config.codingRate = 7;
+  config.syncWord = RADIOLIB_LORA_SYNC_WORD_PRIVATE;
+  config.power = 17;
+  config.preambleLength = 8;
+  int state = radio.begin(config);
+#else
   int state = radio.begin(LORA_FREQ_MHZ, 125.0, 9, 7);
+  if (state == RADIOLIB_ERR_NONE) {
+    radio.setOutputPower(17);
+  }
+#endif
   radioReady = (state == RADIOLIB_ERR_NONE);
   if (radioReady) {
-    radio.setOutputPower(17);
+#if defined(RADIOLIB_VERSION_MAJOR) && (RADIOLIB_VERSION_MAJOR >= 8)
+    radio.setIrqAction(onRadioIrq, true);
+#else
+    radio.setDio0Action(onRadioIrq, RISING);
+#endif
     radio.startReceive();
   }
   Serial.println(radioReady ? "ROVER_LORA_READY" : "ROVER_LORA_ERR");
@@ -176,10 +206,11 @@ void loop() {
     }
   }
 
-  // 3. Listen for incoming LoRa commands from Base Gateway
-  if (radioReady) {
+  // 3. Read incoming LoRa commands from Base Gateway (interrupt-driven)
+  if (radioReady && rxDone) {
+    rxDone = false;
     String rx = "";
-    int st = radio.receive(rx, 25);  // short 25 ms non-blocking window
+    int st = radio.readData(rx);
     if (st == RADIOLIB_ERR_NONE && rx.length() > 0) {
       lastRssi = radio.getRSSI();
       rx.trim();
@@ -189,15 +220,18 @@ void loop() {
           estopFlashUntil = millis() + 2500;
         }
       }
-      radio.startReceive();
     }
+    radio.startReceive();
+  }
 
-    // 4. Broadcast telemetry packet every 400 ms
-    if (millis() - lastTxMs >= 400) {
-      lastTxMs = millis();
-      radio.transmit(lastStat);
-      radio.startReceive();
-    }
+  // 4. Broadcast telemetry packet every 400 ms
+  if (radioReady && millis() - lastTxMs >= 400) {
+    lastTxMs = millis();
+    txBusy = true;
+    radio.transmit(lastStat);
+    txBusy = false;
+    rxDone = false;
+    radio.startReceive();
   }
 
   if (millis() - lastOledMs >= 250) {
