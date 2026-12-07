@@ -22,6 +22,7 @@ class LoRaBaseGateway:
     """Non-blocking USB bridge to Heltec Base Gateway ESP32."""
 
     def __init__(self, port: Optional[str] = None, baudrate: int = 115200) -> None:
+        self._explicit_port = port
         self.port = port
         self.baudrate = baudrate
         self._ser = None
@@ -91,8 +92,10 @@ class LoRaBaseGateway:
             return
         now = time.time()
         if not self.connected:
-            if self.port and now - self._last_probe_ts >= 4.0:
+            if now - self._last_probe_ts >= 4.0:
                 self._last_probe_ts = now
+                if not self._explicit_port:
+                    self.port = None
                 self.connect()
             return
         if not self._ser:

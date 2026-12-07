@@ -28,14 +28,40 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 log = logging.getLogger("rover_agent")
 
 
+def _probe_is_heltec_lora(dev: str) -> bool:
+    """Distinguish Heltec ESP32 LoRa (CP2102) from YDLIDAR G2 (CP2102) without resetting ESP32."""
+    ser = serial.Serial()
+    ser.port = dev
+    ser.baudrate = 115200
+    ser.timeout = 0.25
+    ser.dtr = False
+    ser.rts = False
+    try:
+        ser.open()
+        ser.reset_input_buffer()
+        ser.write(b"P\n")
+        deadline = time.time() + 0.30
+        while time.time() < deadline:
+            line = ser.readline().decode(errors="ignore").strip()
+            if "ROVER_LORA" in line:
+                return True
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            ser.close()
+        except Exception:
+            pass
+
+
 def detect_ports(
     exclude_ports: Optional[Set[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
     Auto-detect Arduino Mega, YDLIDAR G2, and Heltec LoRa USB serial ports on Linux.
     - Arduino Mega uses Atmega16U2 (VID 0x2341 / 0x2A03) or ttyACM*.
-    - YDLIDAR G2 uses Silicon Labs CP2102 (VID 0x10C4, first ttyUSB*).
-    - Heltec ESP32 LoRa OLED uses Espressif (0x303A), CH9102/CH340 (0x1A86), or second CP2102.
+    - YDLIDAR G2 and Heltec V1 both use CP2102 (0x10C4); probes 'P' -> ROVER_LORA_OK when >=2 CP210x exist.
     """
     excluded = exclude_ports or set()
     arduino_port: Optional[str] = None
@@ -65,10 +91,21 @@ def detect_ports(
             elif lora_port is None:
                 lora_port = dev
 
-    if cp210x_ports:
-        lidar_port = cp210x_ports[0]
-        if lora_port is None and len(cp210x_ports) > 1:
-            lora_port = cp210x_ports[1]
+    if len(cp210x_ports) >= 2:
+        for dev in cp210x_ports:
+            if _probe_is_heltec_lora(dev):
+                if lora_port is None:
+                    lora_port = dev
+            elif lidar_port is None:
+                lidar_port = dev
+        if lidar_port is None:
+            lidar_port = next((d for d in cp210x_ports if d != lora_port), cp210x_ports[0])
+    elif len(cp210x_ports) == 1:
+        dev = cp210x_ports[0]
+        if lora_port is None and _probe_is_heltec_lora(dev):
+            lora_port = dev
+        else:
+            lidar_port = dev
 
     return arduino_port, lidar_port, lora_port
 
