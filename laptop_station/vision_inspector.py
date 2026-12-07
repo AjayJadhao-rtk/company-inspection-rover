@@ -307,8 +307,8 @@ class VisionInspector:
             self.events.append(ev)
         self.marker_callback(category, label)
 
-    def log_lidar_alert(self, front_dist_m: float) -> None:
-        """Log close obstacle / blocked aisle detected by YDLIDAR G2."""
+    def log_clearance_alert(self, sensor_tag: str, dist_m: float, label_prefix: str) -> None:
+        """Log close obstacle / blocked aisle alert from LiDAR or HC-SR04 Ultrasonic."""
         frame = None
         with self._lock:
             if self._latest_jpeg:
@@ -316,9 +316,17 @@ class VisionInspector:
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
             frame = np.zeros((240, 420, 3), dtype=np.uint8)
-        cv2.putText(frame, f"LIDAR OBSTACLE: {front_dist_m:.2f}m", (15, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (40, 40, 255), 2)
-        self._maybe_log_event("Safety Alert", f"Blocked path ({front_dist_m:.2f}m)", 1.0, frame)
+        cv2.putText(frame, f"{sensor_tag} OBSTACLE: {dist_m:.2f}m", (15, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.72, (40, 40, 255), 2)
+        self._maybe_log_event("Safety Alert", f"{label_prefix} ({dist_m:.2f}m)", 1.0, frame)
+
+    def log_lidar_alert(self, front_dist_m: float) -> None:
+        """Log close obstacle / blocked aisle detected by YDLIDAR G2."""
+        self.log_clearance_alert("LIDAR", front_dist_m, "Blocked path")
+
+    def log_ultrasonic_alert(self, ultra_dist_m: float) -> None:
+        """Log close glass/low obstacle detected by HC-SR04 ultrasonic sensor."""
+        self.log_clearance_alert("ULTRASONIC", ultra_dist_m, "Ultrasonic obstacle/glass")
 
     def _loop(self) -> None:
         while self._running:

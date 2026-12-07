@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from frontier_planner import FrontierPurePursuitPlanner
+from lora_gateway import LoRaBaseGateway
 from report_generator import generate_inspection_report
 from slam_mapper import OccupancyGridSLAM
 from vision_inspector import VisionInspector
@@ -85,9 +86,10 @@ class LidarOffsetReq(BaseModel):
 
 
 class RoverStationState:
-    def __init__(self, pi_url: str, camera_url: str, simulate: bool) -> None:
+    def __init__(self, pi_url: str, camera_url: str, simulate: bool, lora_port: Optional[str] = None) -> None:
         self.pi_url = pi_url
         self.simulate = simulate
+        self.lora_gw = LoRaBaseGateway(port=lora_port)
         self.pi_connected = False
         self.arduino_connected = False
         self.auto_explore = False
@@ -100,8 +102,12 @@ class RoverStationState:
         self._patrol_pause_until = 0.0
         self.safety_enabled = True
         self.safety_stop = False
+        self.safety_reason = ""
         self.lidar_offset_deg = 180.0
         self.min_front_m: Optional[float] = None
+        self.ultra_cm: Optional[float] = None
+        self.imu_yaw_deg: Optional[float] = None
+        self.lora_connected = False
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
         self.latest_angles: List[float] = []
@@ -165,6 +171,9 @@ class RoverStationState:
         front.sort()
         # Use 4th closest point to ignore isolated 1-3 point noise specks while catching walls >= 0.14m
         min_f = front[3] if len(front) >= 4 else (front[0] if front else 0.0)
+        if self.ultra_cm is not None and 2.0 <= self.ultra_cm < 180.0:
+            ultra_m = self.ultra_cm / 100.0
+            min_f = ultra_m if min_f <= 0.0 else min(min_f, ultra_m)
         avg_l = sum(left_wide) / len(left_wide) if left_wide else 1.0
         avg_r = sum(right_wide) / len(right_wide) if right_wide else 1.0
         left_diag.sort()
@@ -185,8 +194,8 @@ class RoverStationState:
 
         if self._auto_state == "TURNING":
             elapsed = now - self._auto_state_start
-            if (now < self._auto_state_until or min_f < 0.90) and elapsed < 2.8:
-                return (-150, 150) if self._auto_turn_dir > 0 else (150, -150)
+            if (now < self._auto_state_until or min_f < 0.90) and elapsed < 2.2:
+                return (-245, 245) if self._auto_turn_dir > 0 else (245, -245)
             self._auto_state = "FORWARD"
             self._last_plan_ts = 0.0  # force replan after clearing obstacle
 
@@ -205,8 +214,8 @@ class RoverStationState:
             else:
                 self._auto_turn_dir = self._choose_turn_dir(avg_l, avg_r)
             self._auto_state_start = now
-            self._auto_state_until = now + 0.55
-            return (-150, 150) if self._auto_turn_dir > 0 else (150, -150)
+            self._auto_state_until = now + 0.50
+            return (-245, 245) if self._auto_turn_dir > 0 else (245, -245)
 
         # Frontier + Costmap A* replanning
         grid, res_m, origin_cell, pose = self.slam.get_grid_snapshot()
@@ -307,11 +316,20 @@ class RoverStationState:
         if self.min_front_m is not None:
             if self.min_clearance_seen_m is None or self.min_front_m < self.min_clearance_seen_m:
                 self.min_clearance_seen_m = self.min_front_m
-        self.slam.update(angles, ranges, left_pwm=left, right_pwm=right, timestamp=ts)
+        self.slam.update(
+            angles,
+            ranges,
+            left_pwm=left,
+            right_pwm=right,
+            timestamp=ts,
+            imu_yaw_deg=self.imu_yaw_deg,
+        )
 
         is_moving = abs(left) >= 15 or abs(right) >= 15
         if is_moving and self.min_front_m is not None and self.min_front_m < 0.42:
             self.inspector.log_lidar_alert(self.min_front_m)
+        if is_moving and self.ultra_cm is not None and 2.0 <= self.ultra_cm < 30.0:
+            self.inspector.log_ultrasonic_alert(self.ultra_cm / 100.0)
 
     async def send_drive_to_pi(self, left: int, right: int) -> None:
         self.target_motors = (max(-255, min(255, left)), max(-255, min(255, right)))
@@ -354,15 +372,16 @@ class RoverStationState:
             return (0, 0)
 
         if (front_dist is not None and front_dist <= 0.90) or area >= 0.28:
-            # At comfortable following range: rotate gently in place if person steps sideways
+            # At comfortable following range: rotate firmly in place if person steps sideways
             if abs(cx) > 0.18:
-                turn = int(max(-130, min(130, cx * 140)))
+                mag = max(210, min(250, int(abs(cx) * 260)))
+                turn = mag if cx > 0 else -mag
                 return (turn, -turn)
             return (0, 0)
 
         base = 155
-        left = max(-220, min(220, base + steer))
-        right = max(-220, min(220, base - steer))
+        left = max(-240, min(240, base + steer))
+        right = max(-240, min(240, base - steer))
         return (left, right)
 
     def compute_maintain_distance(self, angles: List[float], ranges: List[float]) -> Tuple[int, int]:
@@ -378,12 +397,12 @@ class RoverStationState:
         if (target is not None and too_close_lidar) or too_close_cam or (too_close_lidar and front_dist < 0.70):
             if rear_dist is None or rear_dist > 0.45:
                 return (-140, -140)
-            # Rear is blocked: turn slightly toward clearer side to create side clearance
+            # Rear is blocked: turn firmly toward clearer side to create side clearance
             left_pts = [r for a, r in zip(angles, ranges) if 45.0 <= math.degrees(a) <= 120.0 and r >= 0.30]
             right_pts = [r for a, r in zip(angles, ranges) if -120.0 <= math.degrees(a) <= -45.0 and r >= 0.30]
             avg_l = sum(left_pts) / len(left_pts) if left_pts else 1.0
             avg_r = sum(right_pts) / len(right_pts) if right_pts else 1.0
-            return (-135, 135) if avg_l >= avg_r else (135, -135)
+            return (-245, 245) if avg_l >= avg_r else (245, -245)
 
         return (0, 0)
 
@@ -437,12 +456,21 @@ class RoverStationState:
                     self.target_motors = auto_cmd
                 angles, ranges = self._sim_room_scan()
                 self.last_motors = self.target_motors
+                self.imu_yaw_deg = round(math.degrees(self._sim_pose[2]), 1)
                 self._process_scan(angles, ranges, self.target_motors[0], self.target_motors[1], time.time())
+                if self.min_front_m is not None:
+                    self.ultra_cm = round(self.min_front_m * 100.0, 1)
                 await asyncio.sleep(0.1)
                 continue
 
+            self.lora_gw.poll()
             if not self.pi_url:
                 self.pi_connected = False
+                if (time.time() - self.lora_gw.last_rx_ts) < 5.0:
+                    self.min_front_m = self.lora_gw.front_m
+                    self.ultra_cm = self.lora_gw.ultra_cm
+                    self.imu_yaw_deg = self.lora_gw.yaw_deg
+                    self.safety_stop = self.lora_gw.safety_stop
                 await asyncio.sleep(0.5)
                 continue
 
@@ -459,8 +487,12 @@ class RoverStationState:
                         if msg.get("type") != "telemetry":
                             continue
                         self.arduino_connected = bool(msg.get("arduino_connected", False))
+                        self.lora_connected = bool(msg.get("lora_connected", self.lora_connected))
                         self.safety_enabled = bool(msg.get("safety_enabled", self.safety_enabled))
                         self.safety_stop = bool(msg.get("safety_stop", False))
+                        self.safety_reason = str(msg.get("safety_reason", ""))
+                        self.ultra_cm = msg.get("ultra_cm", None)
+                        self.imu_yaw_deg = msg.get("imu_yaw_deg", None)
                         motors = msg.get("motors", [0, 0])
                         self.last_motors = (int(motors[0]), int(motors[1]))
                         scan = msg.get("scan", {})
@@ -477,6 +509,11 @@ class RoverStationState:
                 self.pi_connected = False
                 self.arduino_connected = False
                 self._ws = None
+                if (time.time() - self.lora_gw.last_rx_ts) < 5.0:
+                    self.min_front_m = self.lora_gw.front_m
+                    self.ultra_cm = self.lora_gw.ultra_cm
+                    self.imu_yaw_deg = self.lora_gw.yaw_deg
+                    self.safety_stop = self.lora_gw.safety_stop
                 log.warning("Pi connection error (%s). Retrying in 2s...", exc)
                 await asyncio.sleep(2.0)
 
@@ -488,11 +525,14 @@ state: Optional[RoverStationState] = None
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     assert state is not None
     state.inspector.start()
+    if not state.simulate:
+        state.lora_gw.connect()
     bg_task = asyncio.create_task(state.background_loop())
     try:
         yield
     finally:
         bg_task.cancel()
+        state.lora_gw.close()
         state.inspector.stop()
 
 
@@ -530,10 +570,17 @@ def api_status() -> JSONResponse:
         "patrol_remaining_s": max(0, int(state.patrol_end_ts - time.time())) if state.patrol_active else 0,
         "safety_enabled": state.safety_enabled,
         "safety_stop": state.safety_stop,
+        "safety_reason": state.safety_reason,
         "lidar_offset_deg": state.lidar_offset_deg,
         "dataset_capture": state.inspector.capture_dataset,
         "dataset_count": state.inspector.dataset_count,
         "min_front_m": round(state.min_front_m, 2) if state.min_front_m is not None else None,
+        "ultra_cm": round(state.ultra_cm, 1) if state.ultra_cm is not None else None,
+        "imu_yaw_deg": round(state.imu_yaw_deg, 1) if state.imu_yaw_deg is not None else None,
+        "lora_connected": state.lora_connected,
+        "lora_gw_connected": state.lora_gw.connected,
+        "lora_rssi_dbm": state.lora_gw.rssi_dbm,
+        "lora_rx_age_s": round(time.time() - state.lora_gw.last_rx_ts, 1) if state.lora_gw.last_rx_ts > 0 else None,
         "motors": list(state.last_motors),
         "pose": {"x": round(pose.x, 2), "y": round(pose.y, 2), "theta_deg": round(math.degrees(pose.theta), 1)},
         "area_m2": state.slam.get_explored_area_m2(),
@@ -701,14 +748,30 @@ def api_camera(req: CameraReq) -> Dict[str, object]:
 
 
 @app.post("/api/reset")
-def api_reset() -> Dict[str, object]:
+async def api_reset() -> Dict[str, object]:
     assert state is not None
     state.slam.reset()
     state.inspector.clear_events()
     state.mission_start_ts = time.time()
     state.min_clearance_seen_m = None
     state._auto_state = "FORWARD"
+    if state._ws is not None:
+        try:
+            await state._ws.send(json.dumps({"type": "zero_imu"}))
+        except Exception:
+            pass
     return {"ok": True}
+
+
+@app.post("/api/lora_estop")
+async def api_lora_estop() -> Dict[str, object]:
+    assert state is not None
+    state.auto_explore = False
+    state.patrol_active = False
+    state.behavior_mode = "manual"
+    await state.send_drive_to_pi(0, 0)
+    lora_sent = state.lora_gw.send_estop()
+    return {"ok": True, "lora_sent": lora_sent}
 
 
 @app.post("/api/report")
@@ -746,6 +809,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Company Inspection Rover Laptop Base Station")
     parser.add_argument("--pi-ip", type=str, default="10.207.239.168", help="Raspberry Pi 3 IP address")
     parser.add_argument("--pi-port", type=int, default=8765, help="Raspberry Pi WebSocket port")
+    parser.add_argument("--lora-port", type=str, default=None, help="Heltec Base LoRa USB serial port (e.g. COM5)")
     parser.add_argument("--phone-url", type=str, default="", help="Phone IP Webcam URL (e.g. http://10.207.239.12:8080/video)")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Dashboard bind host (0.0.0.0 allows mobile + laptop access)")
     parser.add_argument("--port", type=int, default=8000, help="Dashboard HTTP port")
@@ -758,6 +822,6 @@ if __name__ == "__main__":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     args = parse_args()
     pi_ws = "" if args.simulate else (f"ws://{args.pi_ip}:{args.pi_port}" if args.pi_ip else "")
-    state = RoverStationState(pi_url=pi_ws, camera_url=args.phone_url, simulate=args.simulate)
+    state = RoverStationState(pi_url=pi_ws, camera_url=args.phone_url, simulate=args.simulate, lora_port=args.lora_port)
     log.info("Open dashboard on laptop: http://127.0.0.1:%d", args.port)
     uvicorn.run(app, host=args.host, port=args.port, loop="asyncio", log_level="warning")

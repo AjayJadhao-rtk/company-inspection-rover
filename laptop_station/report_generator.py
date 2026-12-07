@@ -69,13 +69,18 @@ def generate_inspection_report(
             f"Successfully mapped {area_m2:.1f} m² across {scan_count} LiDAR sweeps ({distance_m:.2f} m total rover patrol distance)."
         )
 
+    ultra_alerts = [e for e in events if e.category == "Safety Alert" and "Ultrasonic" in e.label]
     if alert_count > 0:
         alert_coords = ", ".join(f"({e.pose_x:.1f}, {e.pose_y:.1f})m" for e in events if e.category == "Safety Alert")[:140]
         recommendations.append(
             f"{alert_count} tight-clearance / blocked-aisle alert(s) recorded near {alert_coords}. Inspect aisles to maintain ≥ 0.60 m emergency clearance."
         )
+        if ultra_alerts:
+            recommendations.append(
+                f"HC-SR04 ultrasonic sensor flagged {len(ultra_alerts)} low or transparent/glass barrier alert(s) below LiDAR height — verify aisle floor/glass hazards."
+            )
     else:
-        recommendations.append("No aisle obstructions or critical LiDAR clearance violations (< 0.42 m) were observed along the patrolled path.")
+        recommendations.append("No aisle obstructions or critical LiDAR/Ultrasonic clearance violations (< 0.42 m / 0.30 m) were observed along the patrolled path.")
 
     if machine_count > 0:
         labels = sorted({e.label for e in events if e.category == "Machine"})

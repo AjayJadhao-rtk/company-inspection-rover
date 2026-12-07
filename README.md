@@ -27,10 +27,18 @@ Designed for industrial/company walkthroughs: maps the facility in real time, av
   - `IN3` → Pin `24`
   - `IN4` → Pin `25`
   - Connect **common GND** between motor battery, L298N, and Arduino Mega.
+- **Arduino Mega 2560 ↔ Sensors (HC-SR04 + MPU-6050):**
+  - `HC-SR04 Ultrasonic` (glass/low-obstacle safety stop `< 30 cm`): `VCC → 5V`, `GND → GND`, `TRIG → Pin 8`, `ECHO → Pin 9`
+  - `MPU-6050 6-Axis IMU` (skid-steer turn yaw + SLAM fusion): `VCC → 5V`, `GND → GND`, `SDA → Pin 20`, `SCL → Pin 21`, `AD0 → GND`
 - **Raspberry Pi 3B+:**
   - USB Port 1 → **Arduino Mega 2560** (`/dev/ttyACM0`)
   - USB Port 2 → **YDLIDAR G2** via CP2102 USB-UART (`/dev/ttyUSB0`, `230400` baud)
+  - USB Port 3 *(optional)* → **Heltec ESP32 LoRa OLED #1** (`heltec_lora/rover_lora_node/rover_lora_node.ino`)
   - Power Pi from a dedicated **5V 2.5A+ power bank / charger** with a short, thick USB cable (never power from a laptop USB port or L298N 5V pin).
+- **2× Heltec ESP32 LoRa OLED (Telemetry OLED + Long-Range E-Stop Backup):**
+  - Install **RadioLib** and **U8g2** in Arduino IDE; set `#define HELTEC_V3` (or `#define HELTEC_V2`) and `#define LORA_FREQ_MHZ 433.0` (or `866.0` matching your antenna).
+  - Flash `heltec_lora/rover_lora_node/rover_lora_node.ino` to Module #1 (plug into Pi USB).
+  - Flash `heltec_lora/base_lora_gateway/base_lora_gateway.ino` to Module #2 (plug into Laptop USB, or pass `--lora-port COMx` to `server.py`). Pressing `PRG` button on Module #2 or clicking **LoRa E-STOP** halts the rover immediately.
 - **Smartphone Camera:** Mount on rover, install **IP Webcam** (Android), connect to the same **2.4 GHz WPA2** hotspot, and tap **Start server** (`http://<PHONE_IP>:8080/video`).
 
 ---

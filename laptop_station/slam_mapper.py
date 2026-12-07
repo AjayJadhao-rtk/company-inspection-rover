@@ -48,6 +48,7 @@ class OccupancyGridSLAM:
         self.lookahead_point: Optional[Tuple[float, float]] = None
         self.scan_count = 0
         self._last_scan_ts: Optional[float] = None
+        self._last_imu_yaw_rad: Optional[float] = None
 
     def reset(self) -> None:
         with self._lock:
@@ -61,6 +62,7 @@ class OccupancyGridSLAM:
             self.lookahead_point = None
             self.scan_count = 0
             self._last_scan_ts = None
+            self._last_imu_yaw_rad = None
 
     def set_plan_overlay(
         self,
@@ -82,21 +84,37 @@ class OccupancyGridSLAM:
         gy = self.origin_cell - int(round(y / self.resolution))
         return gx, gy
 
-    def _predict_motion(self, left_pwm: int, right_pwm: int, dt: float) -> Pose2D:
+    def _predict_motion(
+        self,
+        left_pwm: int,
+        right_pwm: int,
+        dt: float,
+        imu_yaw_deg: Optional[float] = None,
+    ) -> Pose2D:
         dt = max(0.0, min(dt, 0.5))
+        dtheta_imu: Optional[float] = None
+        if imu_yaw_deg is not None:
+            yaw_rad = math.radians(imu_yaw_deg)
+            if self._last_imu_yaw_rad is not None:
+                dtheta_imu = math.atan2(
+                    math.sin(yaw_rad - self._last_imu_yaw_rad),
+                    math.cos(yaw_rad - self._last_imu_yaw_rad),
+                )
+            self._last_imu_yaw_rad = yaw_rad
+
         if abs(left_pwm) < 15 and abs(right_pwm) < 15:
             return Pose2D(self.pose.x, self.pose.y, self.pose.theta)
 
         v_left = (left_pwm / 255.0) * 0.42
         v_right = (right_pwm / 255.0) * 0.42
         v = 0.5 * (v_left + v_right)
-        omega = (v_right - v_left) / 0.24
+        dtheta = dtheta_imu if dtheta_imu is not None else ((v_right - v_left) / 0.24) * dt
 
-        theta_mid = self.pose.theta + 0.5 * omega * dt
+        theta_mid = self.pose.theta + 0.5 * dtheta
         return Pose2D(
             x=self.pose.x + v * math.cos(theta_mid) * dt,
             y=self.pose.y + v * math.sin(theta_mid) * dt,
-            theta=self.pose.theta + omega * dt,
+            theta=self.pose.theta + dtheta,
         )
 
     def _build_score_field(self) -> np.ndarray:
@@ -186,6 +204,7 @@ class OccupancyGridSLAM:
         left_pwm: int = 0,
         right_pwm: int = 0,
         timestamp: Optional[float] = None,
+        imu_yaw_deg: Optional[float] = None,
     ) -> Pose2D:
         if not angles or not ranges:
             return self.get_pose()
@@ -208,7 +227,7 @@ class OccupancyGridSLAM:
             )
             self._last_scan_ts = timestamp
 
-            prior = self._predict_motion(left_pwm, right_pwm, dt)
+            prior = self._predict_motion(left_pwm, right_pwm, dt, imu_yaw_deg=imu_yaw_deg)
             pose = self._match_scan(prior, a_arr, r_arr, is_moving=is_moving)
             actually_moved = (
                 math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) > 0.005

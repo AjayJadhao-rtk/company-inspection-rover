@@ -3,5 +3,6 @@ uvicorn[standard]>=0.30.0
 websockets>=12.0
 numpy>=1.24.0
 opencv-python>=4.9.0,<5.0.0
+pyserial>=3.5
 # Optional (recommended for accurate Person + Machine detection):
 # ultralytics>=8.2.0

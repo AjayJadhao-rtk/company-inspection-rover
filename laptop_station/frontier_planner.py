@@ -260,9 +260,9 @@ class FrontierPurePursuitPlanner:
         y_loc = -st * dx + ct * dy
         ang_err = math.atan2(y_loc, x_loc)
 
-        # If target is behind or sharply to the side, rotate smoothly in place first
-        if abs(ang_err) > math.radians(55.0):
-            turn_pwm = 148
+        # If target is behind or sharply to the side, rotate strongly in place first (4WD skid-steer needs high torque)
+        if abs(ang_err) > math.radians(50.0):
+            turn_pwm = 245
             if ang_err > 0:
                 return (-turn_pwm, turn_pwm), lookahead  # turn left
             return (turn_pwm, -turn_pwm), lookahead      # turn right
@@ -271,7 +271,7 @@ class FrontierPurePursuitPlanner:
         L_eff = max(0.28, dist)
         kappa = (2.0 * y_loc) / (L_eff * L_eff)
         # Positive kappa -> target is to the LEFT -> left wheel slower, right wheel faster
-        delta = int(max(-95, min(95, kappa * 0.24 * 220.0)))
-        left = max(-220, min(220, base_pwm - delta))
-        right = max(-220, min(220, base_pwm + delta))
+        delta = int(max(-125, min(125, kappa * 0.28 * 250.0)))
+        left = max(-250, min(250, base_pwm - delta))
+        right = max(-250, min(250, base_pwm + delta))
         return (left, right), lookahead

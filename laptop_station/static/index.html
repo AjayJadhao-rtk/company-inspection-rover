@@ -48,7 +48,10 @@
     <span id="piPill" class="pill warn">Pi 3: Disconnected</span>
     <span id="ardPill" class="pill warn">Arduino Mega: Unknown</span>
     <span id="detPill" class="pill">Detector: ...</span>
-    <span id="safePill" class="pill">Clearance: --</span>
+    <span id="safePill" class="pill">Front: --</span>
+    <span id="ultraPill" class="pill">US: --</span>
+    <span id="imuPill" class="pill">IMU: --</span>
+    <span id="loraPill" class="pill">LoRa: Standby</span>
   </div>
 </header>
 
@@ -83,9 +86,9 @@
       <div></div>
       <button onmousedown="drive(180,180)" onmouseup="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()">FWD</button>
       <div></div>
-      <button onmousedown="drive(-160,160)" onmouseup="stopRover()" ontouchstart="drive(-160,160)" ontouchend="stopRover()">LEFT</button>
+      <button onmousedown="drive(-245,245)" onmouseup="stopRover()" ontouchstart="drive(-245,245)" ontouchend="stopRover()">LEFT</button>
       <button class="danger" onclick="stopRover()">STOP</button>
-      <button onmousedown="drive(160,-160)" onmouseup="stopRover()" ontouchstart="drive(160,-160)" ontouchend="stopRover()">RIGHT</button>
+      <button onmousedown="drive(245,-245)" onmouseup="stopRover()" ontouchstart="drive(245,-245)" ontouchend="stopRover()">RIGHT</button>
       <div></div>
       <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()">REV</button>
       <div></div>
@@ -106,6 +109,7 @@
     </div>
     <div class="row">
       <button id="lidarRotBtn" class="secondary" style="flex:1" onclick="rotateLidar()">LiDAR Front: 180&deg; (Rotate +90&deg;)</button>
+      <button class="danger" onclick="loraEstop()">LoRa E-STOP</button>
     </div>
 
     <h2 style="margin-top:8px;">Company Inspection Report</h2>
@@ -185,6 +189,10 @@ async function resetMission() {
   await post('/api/reset', {});
 }
 
+async function loraEstop() {
+  await post('/api/lora_estop', {});
+}
+
 async function generateReport() {
   const name = document.getElementById('compName').value || 'Company Facility Inspection';
   const res = await post('/api/report', {company_name: name});
@@ -200,8 +208,8 @@ document.addEventListener('keydown', (e) => {
   activeKey = e.key;
   if (e.key === 'w' || e.key === 'ArrowUp') drive(180, 180);
   else if (e.key === 's' || e.key === 'ArrowDown') drive(-170, -170);
-  else if (e.key === 'a' || e.key === 'ArrowLeft') drive(-160, 160);
-  else if (e.key === 'd' || e.key === 'ArrowRight') drive(160, -160);
+  else if (e.key === 'a' || e.key === 'ArrowLeft') drive(-245, 245);
+  else if (e.key === 'd' || e.key === 'ArrowRight') drive(245, -245);
   else if (e.key === ' ') stopRover();
 });
 
@@ -230,8 +238,28 @@ setInterval(async () => {
 
     document.getElementById('detPill').textContent = 'Detector: ' + s.detector;
     const safePill = document.getElementById('safePill');
-    safePill.textContent = 'Front: ' + (s.min_front_m !== null ? s.min_front_m + ' m' : '--') + (s.safety_stop ? ' (STOP!)' : '');
+    safePill.textContent = 'Front: ' + (s.min_front_m !== null ? s.min_front_m + ' m' : '--') + (s.safety_stop ? ` (STOP: ${s.safety_reason || 'SAFE'})` : '');
     safePill.className = 'pill ' + (s.safety_stop ? 'warn' : 'ok');
+
+    const uPill = document.getElementById('ultraPill');
+    uPill.textContent = 'US: ' + (s.ultra_cm !== null && s.ultra_cm !== undefined ? s.ultra_cm + ' cm' : '--');
+    uPill.className = 'pill ' + (s.ultra_cm !== null && s.ultra_cm < 30 ? 'warn' : (s.ultra_cm !== null ? 'ok' : ''));
+
+    const iPill = document.getElementById('imuPill');
+    iPill.textContent = 'IMU: ' + (s.imu_yaw_deg !== null && s.imu_yaw_deg !== undefined ? s.imu_yaw_deg + '\u00B0' : '--');
+    iPill.className = 'pill ' + (s.imu_yaw_deg !== null && s.imu_yaw_deg !== undefined ? 'ok' : '');
+
+    const lPill = document.getElementById('loraPill');
+    if (s.lora_gw_connected && s.lora_rssi_dbm !== null) {
+      lPill.textContent = `LoRa: ${s.lora_rssi_dbm} dBm`;
+      lPill.className = 'pill ok';
+    } else if (s.lora_connected || s.lora_gw_connected) {
+      lPill.textContent = 'LoRa: USB Ready';
+      lPill.className = 'pill ok';
+    } else {
+      lPill.textContent = 'LoRa: Standby';
+      lPill.className = 'pill';
+    }
 
     document.getElementById('poseTxt').textContent = `${s.pose.x}, ${s.pose.y}, ${s.pose.theta_deg}\u00B0`;
     document.getElementById('areaTxt').textContent = `${s.area_m2} m\u00B2 / ${s.scan_count}`;

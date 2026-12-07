@@ -28,29 +28,53 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 log = logging.getLogger("rover_agent")
 
 
-def detect_ports() -> Tuple[Optional[str], Optional[str]]:
+def detect_ports(
+    exclude_ports: Optional[Set[str]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
-    Auto-detect Arduino Mega and YDLIDAR G2 serial ports on Linux.
-    - YDLIDAR G2 uses Silicon Labs CP2102 (VID 0x10C4).
-    - Arduino Mega uses Atmega16U2 (VID 0x2341 / 0x2A03) or CH340 (VID 0x1A86).
+    Auto-detect Arduino Mega, YDLIDAR G2, and Heltec LoRa USB serial ports on Linux.
+    - Arduino Mega uses Atmega16U2 (VID 0x2341 / 0x2A03) or ttyACM*.
+    - YDLIDAR G2 uses Silicon Labs CP2102 (VID 0x10C4, first ttyUSB*).
+    - Heltec ESP32 LoRa OLED uses Espressif (0x303A), CH9102/CH340 (0x1A86), or second CP2102.
     """
+    excluded = exclude_ports or set()
     arduino_port: Optional[str] = None
     lidar_port: Optional[str] = None
+    lora_port: Optional[str] = None
+    cp210x_ports = []
 
-    for port in serial.tools.list_ports.comports():
+    for port in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
         vid = port.vid
         dev = port.device
         desc = (port.description or "").lower()
-        if vid == 0x10C4 or "cp210" in desc:
-            lidar_port = dev
-        elif vid in (0x2341, 0x2A03, 0x1A86) or "arduino" in desc or "ttyacm" in dev.lower():
-            arduino_port = dev
+        manu = (port.manufacturer or "").lower()
+        if dev in excluded:
+            continue
+        if vid in (0x2341, 0x2A03) or "arduino" in desc or "ttyacm" in dev.lower():
+            if arduino_port is None:
+                arduino_port = dev
+        elif vid == 0x10C4 or "cp210" in desc:
+            cp210x_ports.append(dev)
+        elif vid == 0x303A or "espressif" in manu or "heltec" in desc:
+            if lora_port is None:
+                lora_port = dev
+        elif vid == 0x1A86 or "ch340" in desc or "ch910" in desc:
+            # Prefer ttyACM/genuine Mega first; CH340 falls back to Arduino if Mega missing, else LoRa
+            if arduino_port is None and "ch910" not in desc:
+                arduino_port = dev
+            elif lora_port is None:
+                lora_port = dev
 
-    return arduino_port, lidar_port
+    if cp210x_ports:
+        lidar_port = cp210x_ports[0]
+        if lora_port is None and len(cp210x_ports) > 1:
+            lora_port = cp210x_ports[1]
+
+    return arduino_port, lidar_port, lora_port
 
 
 class ArduinoBridge:
-    """Thread-safe serial bridge to the Arduino Mega motor driver."""
+    """Thread-safe serial bridge to Arduino Mega (motors + HC-SR04 + MPU-6050)."""
 
     def __init__(self, port: Optional[str], baudrate: int = 115200, simulate: bool = False) -> None:
         self.port = port
@@ -59,21 +83,39 @@ class ArduinoBridge:
         self._ser: Optional[serial.Serial] = None
         self.last_cmd: Tuple[int, int] = (0, 0)
         self.connected = False
+        self.ultra_cm: Optional[float] = None
+        self.imu_yaw_deg: Optional[float] = None
+        self.last_sensor_ts = 0.0
+        self._rx_buf = ""
 
     def connect(self) -> bool:
         if self.simulate:
             self.connected = True
+            self.ultra_cm = 120.0
+            self.imu_yaw_deg = 0.0
             log.info("ArduinoBridge running in SIMULATE mode.")
             return True
         if not self.port:
             log.warning("Arduino serial port not found; motor commands disabled.")
             return False
         try:
-            self._ser = serial.Serial(self.port, self.baudrate, timeout=0.2)
+            self._ser = serial.Serial(self.port, self.baudrate, timeout=0.1)
             time.sleep(2.0)  # Arduino Mega resets on serial open
             self._ser.reset_input_buffer()
+            self._rx_buf = ""
             self._ser.write(b"P\n")
-            reply = self._ser.readline().decode(errors="ignore").strip()
+            reply = ""
+            deadline = time.time() + 0.6
+            while time.time() < deadline:
+                line = self._ser.readline().decode(errors="ignore").strip()
+                if not line:
+                    continue
+                if line.startswith("SENS,"):
+                    self._parse_sensor_line(line)
+                    continue
+                reply = line
+                if line == "PONG":
+                    break
             self.connected = True
             log.info("Connected to Arduino Mega on %s (reply=%s)", self.port, reply or "none")
             return True
@@ -81,6 +123,54 @@ class ArduinoBridge:
             log.error("Failed to connect to Arduino on %s: %s", self.port, exc)
             self.connected = False
             return False
+
+    def _parse_sensor_line(self, line: str) -> None:
+        if not line.startswith("SENS,"):
+            return
+        parts = line.split(",")
+        if len(parts) < 3:
+            return
+        try:
+            u = float(parts[1])
+            self.ultra_cm = round(u, 1) if u > 0.0 else None
+        except ValueError:
+            self.ultra_cm = None
+        if parts[2].strip().upper() == "NA":
+            self.imu_yaw_deg = None
+        else:
+            try:
+                self.imu_yaw_deg = round(float(parts[2]), 1)
+            except ValueError:
+                pass
+        self.last_sensor_ts = time.time()
+
+    def poll_sensors(self) -> None:
+        """Non-blocking read of pending SENS,<ultra_cm>,<yaw_deg> lines from Mega."""
+        if self.simulate or not self._ser or not self.connected:
+            return
+        try:
+            waiting = self._ser.in_waiting
+            if waiting <= 0:
+                return
+            chunk = self._ser.read(waiting).decode("ascii", errors="ignore")
+            self._rx_buf += chunk
+            while "\n" in self._rx_buf:
+                line, self._rx_buf = self._rx_buf.split("\n", 1)
+                line = line.strip()
+                if line.startswith("SENS,"):
+                    self._parse_sensor_line(line)
+        except Exception as exc:
+            log.debug("Serial sensor read error: %s", exc)
+
+    def zero_imu(self) -> None:
+        if self.simulate:
+            self.imu_yaw_deg = 0.0
+            return
+        if self._ser and self.connected:
+            try:
+                self._ser.write(b"Z\n")
+            except Exception:
+                pass
 
     def send_motors(self, left: int, right: int) -> None:
         left = max(-255, min(255, int(left)))
@@ -117,21 +207,109 @@ class ArduinoBridge:
             self._ser = None
 
 
+class LoRaBridge:
+    """Optional USB serial bridge to the onboard Heltec ESP32 LoRa OLED node."""
+
+    def __init__(self, port: Optional[str] = None, baudrate: int = 115200) -> None:
+        self.port = port
+        self.baudrate = baudrate
+        self._ser: Optional[serial.Serial] = None
+        self.connected = False
+        self._rx_buf = ""
+        self._last_tx_ts = 0.0
+
+    def connect(self) -> bool:
+        if not self.port:
+            return False
+        try:
+            self._ser = serial.Serial(self.port, self.baudrate, timeout=0.1)
+            self._ser.reset_input_buffer()
+            self._rx_buf = ""
+            self.connected = True
+            log.info("Connected to Rover Heltec LoRa OLED on %s", self.port)
+            return True
+        except Exception as exc:
+            log.warning("Heltec LoRa connect failed on %s: %s", self.port, exc)
+            self.connected = False
+            return False
+
+    def send_status(
+        self,
+        front_m: Optional[float],
+        ultra_cm: Optional[float],
+        yaw_deg: Optional[float],
+        safety_stop: bool,
+        arduino_ok: bool,
+        wifi_clients: int,
+    ) -> None:
+        if not self._ser or not self.connected:
+            return
+        now = time.time()
+        if now - self._last_tx_ts < 0.30:
+            return
+        self._last_tx_ts = now
+        f_txt = f"{front_m:.2f}" if front_m is not None else "-1.0"
+        u_txt = f"{ultra_cm:.1f}" if ultra_cm is not None else "-1.0"
+        y_txt = f"{yaw_deg:.1f}" if yaw_deg is not None else "NA"
+        line = f"STAT,{f_txt},{u_txt},{y_txt},{int(safety_stop)},{int(arduino_ok)},{wifi_clients}\n"
+        try:
+            self._ser.write(line.encode("ascii"))
+        except Exception:
+            self.connected = False
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+    def poll_commands(self) -> Optional[str]:
+        if not self._ser or not self.connected:
+            return None
+        try:
+            waiting = self._ser.in_waiting
+            if waiting <= 0:
+                return None
+            self._rx_buf += self._ser.read(waiting).decode("ascii", errors="ignore")
+            latest_cmd: Optional[str] = None
+            while "\n" in self._rx_buf:
+                line, self._rx_buf = self._rx_buf.split("\n", 1)
+                line = line.strip()
+                if line.startswith("CMD,"):
+                    latest_cmd = line[4:].strip().upper()
+            return latest_cmd
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self._ser:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+
 class RoverAgent:
     def __init__(
         self,
         arduino: ArduinoBridge,
         lidar: YDLidarG2Reader,
-        safety_stop_m: float = 0.35,
+        lora: Optional[LoRaBridge] = None,
+        safety_stop_m: float = 0.42,
+        ultra_stop_cm: float = 30.0,
         arduino_port_override: Optional[str] = None,
         lidar_port_override: Optional[str] = None,
+        lora_port_override: Optional[str] = None,
         simulate: bool = False,
     ) -> None:
         self.arduino = arduino
         self.lidar = lidar
+        self.lora = lora or LoRaBridge()
         self.safety_stop_m = safety_stop_m
+        self.ultra_stop_cm = ultra_stop_cm
         self.arduino_port_override = arduino_port_override
         self.lidar_port_override = lidar_port_override
+        self.lora_port_override = lora_port_override
         self.simulate = simulate
         self.clients: Set[Any] = set()
         self.target_left = 0
@@ -139,6 +317,7 @@ class RoverAgent:
         self.last_drive_msg_ts = 0.0
         self.safety_enabled = True
         self.safety_triggered = False
+        self.safety_reason = ""
         self._hotplug_in_progress = False
         self._last_hotplug_ts = 0.0
 
@@ -151,19 +330,20 @@ class RoverAgent:
 
         left, right = self.target_left, self.target_right
         front_dist = min_front_distance(scan, min_valid_m=self.lidar.min_range_m)
+        ultra_cm = self.arduino.ultra_cm
 
-        # Block any forward/curve-forward motion if safety brake enabled and obstacle < safety_stop_m
+        # Block any forward/curve-forward motion if safety brake enabled and front obstacle too close
         moving_forward = (left + right) > 20 and min(left, right) >= 0
-        if (
-            self.safety_enabled
-            and front_dist is not None
-            and front_dist < self.safety_stop_m
-            and moving_forward
-        ):
+        lidar_hit = front_dist is not None and front_dist < self.safety_stop_m
+        ultra_hit = ultra_cm is not None and 2.0 <= ultra_cm < self.ultra_stop_cm
+
+        if self.safety_enabled and moving_forward and (lidar_hit or ultra_hit):
             left, right = 0, 0
             self.safety_triggered = True
+            self.safety_reason = "ultrasonic" if ultra_hit and not lidar_hit else "lidar"
         else:
             self.safety_triggered = False
+            self.safety_reason = ""
 
         self.arduino.send_motors(left, right)
 
@@ -187,6 +367,8 @@ class RoverAgent:
                     self.target_left = 0
                     self.target_right = 0
                     self.arduino.stop()
+                elif mtype == "zero_imu":
+                    self.arduino.zero_imu()
                 elif mtype == "safety":
                     self.safety_enabled = bool(msg.get("enabled", True))
                 elif mtype == "lidar_config":
@@ -212,13 +394,20 @@ class RoverAgent:
         now = time.time()
         if now - self._last_hotplug_ts < 3.0:
             return
-        if self.arduino.connected and self.lidar.is_running:
-            return
-
+        if self.arduino.connected and self.lidar.is_running and (self.lora.connected or not self.lora_port_override):
+            pass  # still check below if lora port hotplugged
         self._last_hotplug_ts = now
         self._hotplug_in_progress = True
         try:
-            auto_arduino, auto_lidar = detect_ports()
+            used_ports: Set[str] = set()
+            if self.arduino.connected and self.arduino.port:
+                used_ports.add(self.arduino.port)
+            if self.lidar.is_running and self.lidar.port:
+                used_ports.add(self.lidar.port)
+            if self.lora.connected and self.lora.port:
+                used_ports.add(self.lora.port)
+
+            auto_arduino, auto_lidar, auto_lora = detect_ports(exclude_ports=used_ports)
             if not self.arduino.connected:
                 a_port = self.arduino_port_override or auto_arduino
                 if a_port and os.path.exists(a_port):
@@ -233,27 +422,56 @@ class RoverAgent:
                         await asyncio.to_thread(self.lidar.start)
                     except Exception as exc:
                         log.warning("YDLIDAR G2 hotplug start error: %s", exc)
+
+            if not self.lora.connected:
+                lo_port = self.lora_port_override or auto_lora
+                if lo_port and os.path.exists(lo_port) and lo_port not in used_ports:
+                    self.lora.port = lo_port
+                    await asyncio.to_thread(self.lora.connect)
         finally:
             self._hotplug_in_progress = False
 
     async def telemetry_loop(self) -> None:
         while True:
-            if not (self.arduino.connected and self.lidar.is_running):
+            if not (self.arduino.connected and self.lidar.is_running and self.lora.connected):
                 asyncio.create_task(self._check_hotplug())
+
+            self.arduino.poll_sensors()
+            lora_cmd = self.lora.poll_commands()
+            if lora_cmd == "STOP":
+                self.target_left = 0
+                self.target_right = 0
+                self.arduino.stop()
+                self.safety_triggered = True
+                self.safety_reason = "lora_estop"
+                log.warning("Emergency STOP triggered via Heltec LoRa link!")
 
             scan = self.lidar.get_latest_scan()
             self._apply_safety_and_drive(scan)
+            front_dist = min_front_distance(scan, min_valid_m=self.lidar.min_range_m)
+
+            self.lora.send_status(
+                front_m=front_dist,
+                ultra_cm=self.arduino.ultra_cm,
+                yaw_deg=self.arduino.imu_yaw_deg,
+                safety_stop=self.safety_triggered,
+                arduino_ok=self.arduino.connected,
+                wifi_clients=len(self.clients),
+            )
 
             if self.clients:
-                front_dist = min_front_distance(scan, min_valid_m=self.lidar.min_range_m)
                 payload = {
                     "type": "telemetry",
                     "ts": time.time(),
                     "arduino_connected": self.arduino.connected,
+                    "lora_connected": self.lora.connected,
                     "motors": list(self.arduino.last_cmd),
                     "safety_enabled": self.safety_enabled,
                     "safety_stop": self.safety_triggered,
+                    "safety_reason": self.safety_reason,
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
+                    "ultra_cm": self.arduino.ultra_cm,
+                    "imu_yaw_deg": self.arduino.imu_yaw_deg,
                     "scan": {
                         "angles": scan.angles if scan else [],
                         "ranges": scan.ranges if scan else [],
@@ -274,21 +492,26 @@ class RoverAgent:
 
 async def main_async(args: argparse.Namespace) -> None:
     # Wait briefly on cold boot so USB-serial devices finish enumerating
-    auto_arduino, auto_lidar = None, None
+    auto_arduino, auto_lidar, auto_lora = None, None, None
     if not args.simulate:
         for _ in range(8):
-            auto_arduino, auto_lidar = detect_ports()
+            auto_arduino, auto_lidar, auto_lora = detect_ports()
             if (args.arduino_port or auto_arduino) and (args.lidar_port or auto_lidar):
                 break
             await asyncio.sleep(1.0)
 
     arduino_port = args.arduino_port or auto_arduino
     lidar_port = args.lidar_port or auto_lidar or "/dev/ttyUSB0"
+    lora_port = args.lora_port or auto_lora
 
-    log.info("Detected ports -> Arduino: %s | YDLIDAR G2: %s", arduino_port, lidar_port)
+    log.info("Detected ports -> Arduino: %s | YDLIDAR G2: %s | Heltec LoRa: %s", arduino_port, lidar_port, lora_port)
 
     arduino = ArduinoBridge(port=arduino_port, simulate=args.simulate)
     arduino.connect()
+
+    lora = LoRaBridge(port=lora_port)
+    if lora_port and not args.simulate:
+        lora.connect()
 
     lidar = YDLidarG2Reader(
         port=lidar_port,
@@ -305,9 +528,12 @@ async def main_async(args: argparse.Namespace) -> None:
     agent = RoverAgent(
         arduino=arduino,
         lidar=lidar,
+        lora=lora,
         safety_stop_m=args.safety_stop,
+        ultra_stop_cm=args.ultra_stop_cm,
         arduino_port_override=args.arduino_port,
         lidar_port_override=args.lidar_port,
+        lora_port_override=args.lora_port,
         simulate=args.simulate,
     )
 
@@ -329,6 +555,7 @@ async def main_async(args: argparse.Namespace) -> None:
             telemetry_task.cancel()
             stop_task.cancel()
             lidar.stop()
+            lora.close()
             arduino.close()
 
 
@@ -337,7 +564,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="WebSocket server port")
     parser.add_argument("--arduino-port", type=str, default=None, help="Arduino Mega serial port")
     parser.add_argument("--lidar-port", type=str, default=None, help="YDLIDAR G2 serial port")
-    parser.add_argument("--safety-stop", type=float, default=0.42, help="Front safety stop (meters)")
+    parser.add_argument("--lora-port", type=str, default=None, help="Heltec ESP32 LoRa OLED USB serial port")
+    parser.add_argument("--safety-stop", type=float, default=0.42, help="Front LiDAR safety stop (meters)")
+    parser.add_argument("--ultra-stop-cm", type=float, default=30.0, help="Front HC-SR04 safety stop (cm)")
     parser.add_argument("--min-range", type=float, default=0.14, help="Ignore LiDAR hits closer than this (meters)")
     parser.add_argument("--lidar-offset-deg", type=float, default=180.0, help="Rotate LiDAR 0-deg heading offset")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated LiDAR/Arduino")
