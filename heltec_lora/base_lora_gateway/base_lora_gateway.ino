@@ -152,7 +152,7 @@ void sendLoRaCommand(const String &cmd) {
   if (!radioReady) return;
   txBusy = true;
   for (int i = 0; i < 2; i++) {
-    radio.transmit(cmd);
+    radio.transmit(cmd.c_str());
     delay(15);
   }
   txBusy = false;
