@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import json
 import logging
 import math
 import os
 import signal
+import threading
 import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional, Set, Tuple
 
 import serial
@@ -359,13 +362,80 @@ class RoverAgent:
         self.safety_enabled = True
         self.safety_triggered = False
         self.safety_reason = ""
+        self.auto_explore = False
+        self._auto_state = "FORWARD"
+        self._auto_state_until = 0.0
+        self._auto_state_start = 0.0
+        self._auto_turn_dir = 1
         self._hotplug_in_progress = False
         self._last_hotplug_ts = 0.0
 
+    def _compute_onboard_auto(self, scan: Optional[LidarScan]) -> Tuple[int, int]:
+        """Stand-alone reactive obstacle avoidance when driven directly from mobile app."""
+        if scan is None or not scan.angles or not scan.ranges:
+            return (0, 0)
+
+        front, left_w, right_w = [], [], []
+        for a, r in zip(scan.angles, scan.ranges):
+            if r < self.lidar.min_range_m or r > 10.0:
+                continue
+            deg = math.degrees(a)
+            if -36.0 <= deg <= 36.0:
+                front.append(r)
+            elif 38.0 < deg <= 125.0:
+                left_w.append(r)
+            elif -125.0 <= deg < -38.0:
+                right_w.append(r)
+
+        front.sort()
+        min_f = front[3] if len(front) >= 4 else (front[0] if front else 1.5)
+        if self.arduino.ultra_cm is not None and 2.0 <= self.arduino.ultra_cm < 180.0:
+            min_f = min(min_f, self.arduino.ultra_cm / 100.0)
+        avg_l = sum(left_w) / len(left_w) if left_w else 1.0
+        avg_r = sum(right_w) / len(right_w) if right_w else 1.0
+
+        now = time.time()
+        if self._auto_state == "BACKING":
+            if now < self._auto_state_until:
+                return (-150, -150)
+            self._auto_state = "TURNING"
+            self._auto_turn_dir = 1 if avg_l >= avg_r else -1
+            self._auto_state_start = now
+            self._auto_state_until = now + 0.55
+
+        if self._auto_state == "TURNING":
+            if (now < self._auto_state_until or min_f < 0.85) and (now - self._auto_state_start) < 2.2:
+                return (-245, 245) if self._auto_turn_dir > 0 else (245, -245)
+            self._auto_state = "FORWARD"
+
+        if min_f < 0.44:
+            self._auto_state = "BACKING"
+            self._auto_state_start = now
+            self._auto_state_until = now + 0.60
+            return (-150, -150)
+
+        if min_f < 0.72:
+            self._auto_state = "TURNING"
+            self._auto_turn_dir = 1 if avg_l >= avg_r else -1
+            self._auto_state_start = now
+            self._auto_state_until = now + 0.50
+            return (-245, 245) if self._auto_turn_dir > 0 else (245, -245)
+
+        steer = 0
+        if avg_l < 0.75:
+            steer -= int((0.75 - avg_l) * 110)
+        if avg_r < 0.75:
+            steer += int((0.75 - avg_r) * 110)
+        steer = max(-55, min(55, steer))
+        return (155 - steer, 155 + steer)
+
     def _apply_safety_and_drive(self, scan: Optional[LidarScan]) -> None:
         now = time.time()
-        # Deadman timeout: if laptop stops sending commands for >1.5s, stop motors
-        if now - self.last_drive_msg_ts > 1.5 and (self.target_left != 0 or self.target_right != 0):
+        if self.auto_explore:
+            self.target_left, self.target_right = self._compute_onboard_auto(scan)
+            self.last_drive_msg_ts = now
+        # Deadman timeout: if laptop/phone stops sending commands for >1.5s, stop motors
+        elif now - self.last_drive_msg_ts > 1.5 and (self.target_left != 0 or self.target_right != 0):
             self.target_left = 0
             self.target_right = 0
 
@@ -401,13 +471,22 @@ class RoverAgent:
 
                 mtype = msg.get("type")
                 if mtype == "drive":
+                    self.auto_explore = False
                     self.target_left = int(msg.get("left", 0))
                     self.target_right = int(msg.get("right", 0))
                     self.last_drive_msg_ts = time.time()
                 elif mtype == "stop":
+                    self.auto_explore = False
                     self.target_left = 0
                     self.target_right = 0
                     self.arduino.stop()
+                elif mtype == "auto":
+                    self.auto_explore = bool(msg.get("enabled", False))
+                    self._auto_state = "FORWARD"
+                    if not self.auto_explore:
+                        self.target_left = 0
+                        self.target_right = 0
+                        self.arduino.stop()
                 elif mtype == "zero_imu":
                     self.arduino.zero_imu()
                 elif mtype == "safety":
@@ -425,6 +504,7 @@ class RoverAgent:
             self.clients.discard(websocket)
             log.info("Base station disconnected: %s", peer)
             if not self.clients:
+                self.auto_explore = False
                 self.target_left = 0
                 self.target_right = 0
                 self.arduino.stop()
@@ -509,6 +589,7 @@ class RoverAgent:
                     "safety_enabled": self.safety_enabled,
                     "safety_stop": self.safety_triggered,
                     "safety_reason": self.safety_reason,
+                    "auto_explore": self.auto_explore,
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
@@ -528,6 +609,35 @@ class RoverAgent:
                     self.clients.discard(ws)
 
             await asyncio.sleep(0.1)
+
+
+class _MobileAppHandler(SimpleHTTPRequestHandler):
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".webmanifest": "application/manifest+json",
+        ".svg": "image/svg+xml",
+    }
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def start_mobile_app_server(http_port: int) -> Optional[ThreadingHTTPServer]:
+    if http_port <= 0:
+        return None
+    app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile_app")
+    if not os.path.isdir(app_dir):
+        log.warning("Mobile app folder missing (%s); direct phone UI disabled.", app_dir)
+        return None
+    handler = functools.partial(_MobileAppHandler, directory=app_dir)
+    srv = ThreadingHTTPServer(("0.0.0.0", http_port), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("Minimalist Mobile Joystick App ready at http://0.0.0.0:%d", http_port)
+    return srv
 
 
 async def main_async(args: argparse.Namespace) -> None:
@@ -585,6 +695,8 @@ async def main_async(args: argparse.Namespace) -> None:
         except NotImplementedError:
             pass
 
+    http_srv = start_mobile_app_server(args.http_port)
+
     log.info("Starting WebSocket server on ws://0.0.0.0:%d", args.port)
     async with websockets.serve(agent.ws_handler, "0.0.0.0", args.port, max_size=2**22):
         telemetry_task = asyncio.create_task(agent.telemetry_loop())
@@ -594,6 +706,9 @@ async def main_async(args: argparse.Namespace) -> None:
         finally:
             telemetry_task.cancel()
             stop_task.cancel()
+            if http_srv:
+                http_srv.shutdown()
+                http_srv.server_close()
             lidar.stop()
             lora.close()
             arduino.close()
@@ -602,6 +717,7 @@ async def main_async(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Raspberry Pi 3 Rover Edge Agent")
     parser.add_argument("--port", type=int, default=8765, help="WebSocket server port")
+    parser.add_argument("--http-port", type=int, default=8088, help="Direct Mobile Joystick App HTTP port (0 to disable)")
     parser.add_argument("--arduino-port", type=str, default=None, help="Arduino Mega serial port")
     parser.add_argument("--lidar-port", type=str, default=None, help="YDLIDAR G2 serial port")
     parser.add_argument("--lora-port", type=str, default=None, help="Heltec ESP32 LoRa OLED USB serial port")

@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"/>
+<meta name="theme-color" content="#090d16"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<link rel="manifest" href="/manifest.webmanifest"/>
+<link rel="icon" href="/icon.svg" type="image/svg+xml"/>
+<title>Rover Control</title>
+<style>
+  :root {
+    --bg: #090d16;
+    --card: #111827;
+    --border: #1e293b;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --red: #ef4444;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+  .app {
+    height: 100dvh; max-width: 520px; margin: 0 auto;
+    padding: 12px 14px 16px;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .status-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: #34d399; border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.12); }
+  .pill.warn { color: #fca5a5; border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.16); }
+  .icon-btn {
+    width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-size: 16px; cursor: pointer;
+    display: grid; place-items: center; flex-shrink: 0;
+  }
+  .view-box {
+    flex: 1; min-height: 140px; max-height: 290px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+    position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  canvas#radar { width: 100%; height: 100%; display: block; }
+  img#camView { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .view-tabs {
+    position: absolute; top: 8px; left: 8px; display: flex; gap: 4px; z-index: 2;
+  }
+  .tab {
+    font-size: 11px; font-weight: 600; padding: 4px 8px; border-radius: 8px;
+    border: 1px solid var(--border); background: rgba(9,13,22,0.78); color: var(--muted); cursor: pointer;
+  }
+  .tab.active { color: var(--text); border-color: var(--accent); }
+  .telemetry-overlay {
+    position: absolute; bottom: 8px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
+    pointer-events: none;
+  }
+  .actions {
+    display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 8px;
+  }
+  .btn {
+    height: 44px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+  .btn.active-green { background: rgba(16,185,129,0.2); border-color: var(--green); color: #34d399; }
+  .btn.active-blue { background: rgba(56,189,248,0.2); border-color: var(--accent); color: var(--accent); }
+  .btn.stop { background: #dc2626; border-color: #ef4444; color: #fff; letter-spacing: 0.04em; }
+  .joy-wrap {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 4px 0 2px;
+  }
+  .joy-base {
+    width: 210px; height: 210px; border-radius: 50%;
+    background: radial-gradient(circle at center, #131d31 0%, #0b1120 72%);
+    border: 2px solid #243247;
+    box-shadow: inset 0 0 24px rgba(0,0,0,0.6), 0 8px 24px rgba(0,0,0,0.35);
+    position: relative; touch-action: none; cursor: grab;
+  }
+  .joy-cross {
+    position: absolute; inset: 0; pointer-events: none; opacity: 0.25;
+  }
+  .joy-cross::before, .joy-cross::after {
+    content: ""; position: absolute; background: var(--accent);
+  }
+  .joy-cross::before { left: 50%; top: 18px; bottom: 18px; width: 1px; transform: translateX(-50%); }
+  .joy-cross::after  { top: 50%; left: 18px; right: 18px; height: 1px; transform: translateY(-50%); }
+  .joy-knob {
+    width: 72px; height: 72px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #7dd3fc, #0284c7);
+    border: 2px solid #bae6fd;
+    box-shadow: 0 6px 18px rgba(56,189,248,0.35);
+    position: absolute; left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  .joy-hint {
+    margin-top: 6px; font-size: 11px; color: var(--muted); letter-spacing: 0.02em;
+  }
+  .modal {
+    position: fixed; inset: 0; background: rgba(2,6,23,0.8);
+    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 20;
+  }
+  .modal.open { display: flex; }
+  .modal-card {
+    width: 100%; max-width: 360px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .modal-card h3 { margin: 0; font-size: 15px; }
+  .modal-card label { font-size: 11px; color: var(--muted); display: block; margin-bottom: 4px; }
+  .modal-card input {
+    width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155;
+    background: #090d16; color: var(--text); font-size: 13px;
+  }
+  .modal-row { display: flex; gap: 8px; margin-top: 4px; }
+  .modal-row .btn { flex: 1; height: 38px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="status-group">
+      <span id="connPill" class="pill warn">Connecting...</span>
+      <span id="frontPill" class="pill">Front: --</span>
+      <span id="usPill" class="pill">US: --</span>
+      <span id="imuPill" class="pill">0&deg;</span>
+    </div>
+    <button class="icon-btn" onclick="openSettings()" title="Settings">&#9881;</button>
+  </div>
+
+  <div class="view-box">
+    <div class="view-tabs">
+      <button id="tabRadar" class="tab active" onclick="setView('radar')">LiDAR</button>
+      <button id="tabCam" class="tab" onclick="setView('cam')">Camera</button>
+    </div>
+    <canvas id="radar"></canvas>
+    <img id="camView" alt="Camera"/>
+    <div class="telemetry-overlay">
+      <span id="pwmTxt">PWM: 0, 0</span>
+      <span id="ardTxt">Mega: --</span>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="autoBtn" class="btn" onclick="toggleAuto()">Auto: OFF</button>
+    <button class="btn stop" onclick="emergencyStop()">STOP</button>
+    <button id="safeBtn" class="btn active-green" onclick="toggleSafety()">Safe: ON</button>
+  </div>
+
+  <div class="joy-wrap">
+    <div id="joyBase" class="joy-base">
+      <div class="joy-cross"></div>
+      <div id="joyKnob" class="joy-knob"></div>
+    </div>
+    <div class="joy-hint">Drag joystick or use WASD / Arrow keys</div>
+  </div>
+</div>
+
+<div id="settingsModal" class="modal" onclick="if(event.target===this)closeSettings()">
+  <div class="modal-card">
+    <h3>Rover Connection</h3>
+    <div>
+      <label>Raspberry Pi IP / WebSocket URL</label>
+      <input id="piInput" type="text" placeholder="10.207.239.168"/>
+    </div>
+    <div>
+      <label>Camera Stream URL (optional)</label>
+      <input id="camInput" type="text" placeholder="http://10.207.239.215:8080/video"/>
+    </div>
+    <div class="modal-row">
+      <button class="btn" onclick="rotateLidar()">Rotate LiDAR +90&deg;</button>
+      <button class="btn active-blue" onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const defaultHost = location.hostname || '10.207.239.168';
+let piHost = localStorage.getItem('rover_pi_host') || defaultHost;
+let camUrl = localStorage.getItem('rover_cam_url') || '';
+let ws = null;
+let autoOn = false;
+let safetyOn = true;
+let lidarOffset = 180;
+let viewMode = 'radar';
+let latestScan = { angles: [], ranges: [] };
+
+function normalizeWsUrl(val) {
+  let s = (val || '').trim();
+  if (!s) s = defaultHost;
+  if (s.startsWith('ws://') || s.startsWith('wss://')) return s;
+  return s.includes(':') ? `ws://${s}` : `ws://${s}:8765`;
+}
+
+function connectWs() {
+  if (ws) { try { ws.close(); } catch (_) {} }
+  const url = normalizeWsUrl(piHost);
+  const pill = document.getElementById('connPill');
+  pill.textContent = 'Connecting...';
+  pill.className = 'pill warn';
+
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    pill.textContent = 'Pi Online';
+    pill.className = 'pill ok';
+  };
+  ws.onclose = () => {
+    pill.textContent = 'Offline';
+    pill.className = 'pill warn';
+    setTimeout(connectWs, 2000);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+  ws.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type !== 'telemetry') return;
+      safetyOn = !!m.safety_enabled;
+      autoOn = !!m.auto_explore;
+      updateButtons(m);
+      if (m.scan) {
+        latestScan = m.scan;
+        if (viewMode === 'radar') drawRadar(m.scan);
+      }
+    } catch (_) {}
+  };
+}
+
+function sendWs(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function updateButtons(m) {
+  const fPill = document.getElementById('frontPill');
+  fPill.textContent = 'Front: ' + (m.min_front_m !== null && m.min_front_m !== undefined ? m.min_front_m.toFixed(2) + 'm' : '--');
+  fPill.className = 'pill ' + (m.safety_stop ? 'warn' : (m.min_front_m !== null && m.min_front_m < 0.45 ? 'warn' : 'ok'));
+
+  const uPill = document.getElementById('usPill');
+  uPill.textContent = 'US: ' + (m.ultra_cm !== null && m.ultra_cm !== undefined ? Math.round(m.ultra_cm) + 'cm' : '--');
+  uPill.className = 'pill ' + (m.ultra_cm !== null && m.ultra_cm < 30 ? 'warn' : '');
+
+  document.getElementById('imuPill').textContent = (m.imu_yaw_deg !== null && m.imu_yaw_deg !== undefined ? Math.round(m.imu_yaw_deg) + '\u00B0' : '--');
+  document.getElementById('ardTxt').textContent = m.arduino_connected ? 'Mega: Ready' : 'Mega: Offline';
+  document.getElementById('pwmTxt').textContent = `PWM: ${m.motors ? m.motors[0] : 0}, ${m.motors ? m.motors[1] : 0}` + (m.safety_stop ? ' (STOP)' : '');
+
+  const autoBtn = document.getElementById('autoBtn');
+  autoBtn.textContent = 'Auto: ' + (autoOn ? 'ON' : 'OFF');
+  autoBtn.className = 'btn ' + (autoOn ? 'active-blue' : '');
+
+  const safeBtn = document.getElementById('safeBtn');
+  safeBtn.textContent = 'Safe: ' + (safetyOn ? 'ON' : 'OFF');
+  safeBtn.className = 'btn ' + (safetyOn ? 'active-green' : '');
+}
+
+function setView(mode) {
+  viewMode = mode;
+  document.getElementById('tabRadar').className = 'tab ' + (mode === 'radar' ? 'active' : '');
+  document.getElementById('tabCam').className = 'tab ' + (mode === 'cam' ? 'active' : '');
+  const radar = document.getElementById('radar');
+  const cam = document.getElementById('camView');
+  if (mode === 'cam') {
+    radar.style.display = 'none';
+    cam.style.display = 'block';
+    if (camUrl && cam.src !== camUrl) cam.src = camUrl;
+  } else {
+    cam.style.display = 'none';
+    radar.style.display = 'block';
+    drawRadar(latestScan);
+  }
+}
+
+function drawRadar(scan) {
+  const c = document.getElementById('radar');
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 320, h = c.clientHeight || 220;
+  if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w / 2, cy = h / 2;
+  const maxR = Math.min(w, h) * 0.44;
+  const maxMeters = 3.5;
+
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx.lineWidth = 1;
+  [1, 2, 3].forEach(m => {
+    ctx.beginPath();
+    ctx.arc(cx, cy, (m / maxMeters) * maxR, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+
+  // Forward direction cone (-35 to +35 deg)
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, maxR, -Math.PI/2 - 0.61, -Math.PI/2 + 0.61);
+  ctx.closePath();
+  ctx.fill();
+
+  const angles = scan.angles || [], ranges = scan.ranges || [];
+  ctx.fillStyle = '#38bdf8';
+  for (let i = 0; i < angles.length; i++) {
+    const r = ranges[i];
+    if (r < 0.14 || r > maxMeters) continue;
+    const pxDist = (r / maxMeters) * maxR;
+    // angle 0 = straight ahead (top of screen = -PI/2); +angle = left
+    const screenAng = -Math.PI / 2 - angles[i];
+    const x = cx + pxDist * Math.cos(screenAng);
+    const y = cy + pxDist * Math.sin(screenAng);
+    ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+  }
+
+  // Rover center triangle
+  ctx.fillStyle = '#10b981';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 9);
+  ctx.lineTo(cx - 7, cy + 7);
+  ctx.lineTo(cx + 7, cy + 7);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// --- Analog Virtual Joystick ---
+const joyBase = document.getElementById('joyBase');
+const joyKnob = document.getElementById('joyKnob');
+let activePtr = null;
+let joyVector = { x: 0, y: 0 };
+let driveLoop = null;
+
+function joyToPwm(nx, ny) {
+  // nx: -1 (left)..+1 (right), ny: -1 (up/fwd)..+1 (down/rev)
+  const mag = Math.hypot(nx, ny);
+  if (mag < 0.12) return [0, 0];
+  const fwd = -ny;
+  const turn = nx;
+  // Pure skid-steer turn gets 245 PWM boost when mostly rotating in place
+  const baseScale = 210;
+  const turnScale = Math.abs(fwd) < 0.28 ? 245 : 175;
+  let left = Math.round(fwd * baseScale + turn * turnScale);
+  let right = Math.round(fwd * baseScale - turn * turnScale);
+  left = Math.max(-255, Math.min(255, left));
+  right = Math.max(-255, Math.min(255, right));
+  return [left, right];
+}
+
+function sendJoy() {
+  const [l, r] = joyToPwm(joyVector.x, joyVector.y);
+  sendWs({ type: 'drive', left: l, right: r });
+}
+
+function updateStick(clientX, clientY) {
+  const rect = joyBase.getBoundingClientRect();
+  const radius = rect.width * 0.5 - 30;
+  let dx = clientX - (rect.left + rect.width / 2);
+  let dy = clientY - (rect.top + rect.height / 2);
+  const dist = Math.hypot(dx, dy);
+  if (dist > radius) {
+    dx = (dx / dist) * radius;
+    dy = (dy / dist) * radius;
+  }
+  joyKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+  joyVector = { x: dx / radius, y: dy / radius };
+}
+
+function resetStick() {
+  activePtr = null;
+  joyVector = { x: 0, y: 0 };
+  joyKnob.style.transform = 'translate(-50%, -50%)';
+  clearInterval(driveLoop);
+  driveLoop = null;
+  sendWs({ type: 'stop' });
+}
+
+joyBase.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  activePtr = e.pointerId;
+  joyBase.setPointerCapture(e.pointerId);
+  if (autoOn) toggleAuto(false);
+  updateStick(e.clientX, e.clientY);
+  sendJoy();
+  if (!driveLoop) driveLoop = setInterval(sendJoy, 120);
+});
+
+joyBase.addEventListener('pointermove', (e) => {
+  if (activePtr !== e.pointerId) return;
+  updateStick(e.clientX, e.clientY);
+});
+
+joyBase.addEventListener('pointerup', (e) => { if (activePtr === e.pointerId) resetStick(); });
+joyBase.addEventListener('pointercancel', (e) => { if (activePtr === e.pointerId) resetStick(); });
+window.addEventListener('blur', resetStick);
+
+// Keyboard support for laptop fallback
+let activeKey = null;
+document.addEventListener('keydown', (e) => {
+  if (document.getElementById('settingsModal').classList.contains('open')) return;
+  if (activeKey === e.key) return;
+  activeKey = e.key;
+  if (e.key === 'w' || e.key === 'ArrowUp') joyVector = { x: 0, y: -0.9 };
+  else if (e.key === 's' || e.key === 'ArrowDown') joyVector = { x: 0, y: 0.85 };
+  else if (e.key === 'a' || e.key === 'ArrowLeft') joyVector = { x: -1, y: 0 };
+  else if (e.key === 'd' || e.key === 'ArrowRight') joyVector = { x: 1, y: 0 };
+  else if (e.key === ' ') { emergencyStop(); return; }
+  else return;
+  sendJoy();
+  if (!driveLoop) driveLoop = setInterval(sendJoy, 120);
+});
+document.addEventListener('keyup', (e) => {
+  if (['w','a','s','d','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
+    activeKey = null;
+    resetStick();
+  }
+});
+
+function emergencyStop() {
+  autoOn = false;
+  resetStick();
+  sendWs({ type: 'auto', enabled: false });
+  sendWs({ type: 'stop' });
+}
+
+function toggleAuto(force) {
+  autoOn = (typeof force === 'boolean') ? force : !autoOn;
+  sendWs({ type: 'auto', enabled: autoOn });
+}
+
+function toggleSafety() {
+  safetyOn = !safetyOn;
+  sendWs({ type: 'safety', enabled: safetyOn });
+}
+
+function rotateLidar() {
+  lidarOffset = (lidarOffset + 90) % 360;
+  sendWs({ type: 'lidar_config', angle_offset_deg: lidarOffset });
+}
+
+function openSettings() {
+  document.getElementById('piInput').value = piHost;
+  document.getElementById('camInput').value = camUrl;
+  document.getElementById('settingsModal').classList.add('open');
+}
+function closeSettings() { document.getElementById('settingsModal').classList.remove('open'); }
+function saveSettings() {
+  piHost = document.getElementById('piInput').value.trim() || defaultHost;
+  camUrl = document.getElementById('camInput').value.trim();
+  localStorage.setItem('rover_pi_host', piHost);
+  localStorage.setItem('rover_cam_url', camUrl);
+  closeSettings();
+  connectWs();
+  if (viewMode === 'cam' && camUrl) document.getElementById('camView').src = camUrl;
+}
+
+connectWs();
+window.addEventListener('resize', () => { if (viewMode === 'radar') drawRadar(latestScan); });
+</script>
+</body>
+</html>
