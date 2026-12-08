@@ -110,6 +110,7 @@ class RoverStationState:
         self.lora_connected = False
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
+        self._last_manual_drive_ts = 0.0
         self.latest_angles: List[float] = []
         self.latest_ranges: List[float] = []
         self.mission_start_ts = time.time()
@@ -504,6 +505,11 @@ class RoverStationState:
                         if auto_cmd is not None:
                             await self.send_drive_to_pi(auto_cmd[0], auto_cmd[1])
                         else:
+                            if (
+                                self.target_motors != (0, 0)
+                                and (time.time() - self._last_manual_drive_ts) > 0.70
+                            ):
+                                self.target_motors = (0, 0)
                             await self.send_drive_to_pi(self.target_motors[0], self.target_motors[1])
             except Exception as exc:
                 self.pi_connected = False
@@ -629,6 +635,7 @@ async def api_drive(req: DriveReq) -> Dict[str, object]:
     state.patrol_active = False
     state.behavior_mode = "manual"
     state.inspector.person_only_mode = False
+    state._last_manual_drive_ts = time.time()
     await state.send_drive_to_pi(req.left, req.right)
     return {"ok": True, "motors": list(state.target_motors)}
 

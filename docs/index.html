@@ -92,13 +92,13 @@
     <h2>Rover Controls (WASD / Arrows)</h2>
     <div class="dpad">
       <div></div>
-      <button onmousedown="drive(180,180)" onmouseup="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()">FWD</button>
+      <button onmousedown="drive(180,180)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()" ontouchcancel="stopRover()">FWD</button>
       <div></div>
-      <button onmousedown="drive(-245,245)" onmouseup="stopRover()" ontouchstart="drive(-245,245)" ontouchend="stopRover()">LEFT</button>
+      <button onmousedown="drive(-245,245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-245,245)" ontouchend="stopRover()" ontouchcancel="stopRover()">LEFT</button>
       <button class="danger" onclick="stopRover()">STOP</button>
-      <button onmousedown="drive(245,-245)" onmouseup="stopRover()" ontouchstart="drive(245,-245)" ontouchend="stopRover()">RIGHT</button>
+      <button onmousedown="drive(245,-245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(245,-245)" ontouchend="stopRover()" ontouchcancel="stopRover()">RIGHT</button>
       <div></div>
-      <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()">REV</button>
+      <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()" ontouchcancel="stopRover()">REV</button>
       <div></div>
     </div>
     <div class="row">
@@ -151,8 +151,19 @@ async function post(path, body) {
   return res.json();
 }
 
-function drive(left, right) { post('/api/drive', {left, right}); }
-function stopRover() { post('/api/drive', {left: 0, right: 0}); }
+let holdTimer = null;
+function drive(left, right) {
+  clearInterval(holdTimer);
+  post('/api/drive', {left, right});
+  holdTimer = setInterval(() => post('/api/drive', {left, right}), 220);
+}
+function stopRover() {
+  clearInterval(holdTimer);
+  holdTimer = null;
+  post('/api/drive', {left: 0, right: 0});
+}
+window.addEventListener('blur', stopRover);
+document.addEventListener('pointerup', () => { if (holdTimer) stopRover(); });
 async function toggleAuto() { await post('/api/auto', {enabled: !autoMode}); }
 async function toggleSafety() { await post('/api/safety', {enabled: !safetyOn}); }
 async function togglePatrol() {

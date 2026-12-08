@@ -50,6 +50,12 @@ class OccupancyGridSLAM:
         self._last_scan_ts: Optional[float] = None
         self._last_imu_yaw_rad: Optional[float] = None
 
+        # Anchor rendering viewport to fixed 12m x 12m window centered at (0,0) so map stays steady on screen
+        init_side = min(self.size_cells, int(round(12.0 / self.resolution)))
+        self._view_x0 = max(0, self.origin_cell - init_side // 2)
+        self._view_y0 = max(0, self.origin_cell - init_side // 2)
+        self._view_side = init_side
+
     def reset(self) -> None:
         with self._lock:
             self.log_odds.fill(0.0)
@@ -63,6 +69,10 @@ class OccupancyGridSLAM:
             self.scan_count = 0
             self._last_scan_ts = None
             self._last_imu_yaw_rad = None
+            init_side = min(self.size_cells, int(round(12.0 / self.resolution)))
+            self._view_x0 = max(0, self.origin_cell - init_side // 2)
+            self._view_y0 = max(0, self.origin_cell - init_side // 2)
+            self._view_side = init_side
 
     def set_plan_overlay(
         self,
@@ -103,7 +113,8 @@ class OccupancyGridSLAM:
             self._last_imu_yaw_rad = yaw_rad
 
         if abs(left_pwm) < 15 and abs(right_pwm) < 15:
-            return Pose2D(self.pose.x, self.pose.y, self.pose.theta)
+            dtheta_only = dtheta_imu if dtheta_imu is not None else 0.0
+            return Pose2D(self.pose.x, self.pose.y, self.pose.theta + dtheta_only)
 
         v_left = (left_pwm / 255.0) * 0.42
         v_right = (right_pwm / 255.0) * 0.42
@@ -142,6 +153,28 @@ class OccupancyGridSLAM:
         field = score_field if score_field is not None else self.log_odds
         return float(np.sum(field[gy[valid], gx[valid]]))
 
+    def _score_candidates(
+        self,
+        xs: np.ndarray,
+        ys: np.ndarray,
+        thetas: np.ndarray,
+        angles: np.ndarray,
+        ranges: np.ndarray,
+        field: np.ndarray,
+    ) -> np.ndarray:
+        """Vectorized evaluation of N candidate poses against blurred occupancy field."""
+        ang_mat = thetas[:, None] + angles[None, :]
+        wx = xs[:, None] + ranges[None, :] * np.cos(ang_mat)
+        wy = ys[:, None] + ranges[None, :] * np.sin(ang_mat)
+        gx = np.rint(wx / self.resolution).astype(np.int32) + self.origin_cell
+        gy = self.origin_cell - np.rint(wy / self.resolution).astype(np.int32)
+
+        valid = (gx >= 0) & (gx < self.size_cells) & (gy >= 0) & (gy < self.size_cells)
+        gx_c = np.clip(gx, 0, self.size_cells - 1)
+        gy_c = np.clip(gy, 0, self.size_cells - 1)
+        vals = np.where(valid, field[gy_c, gx_c], -0.5)
+        return np.sum(vals, axis=1)
+
     def _match_scan(
         self,
         prior: Pose2D,
@@ -162,33 +195,45 @@ class OccupancyGridSLAM:
         best_pose = self.pose
         best_score = stationary_score
 
-        # Search around both current stationary pose and motion prior
+        # Search around current pose and motion/IMU prior (tracks both driving & carrying)
         centers = [self.pose]
-        if is_moving:
+        if (
+            is_moving
+            or abs(prior.theta - self.pose.theta) > 0.01
+            or math.hypot(prior.x - self.pose.x, prior.y - self.pose.y) > 0.01
+        ):
             centers.append(prior)
 
-        for center in centers:
-            for dtheta in (-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.20):
-                cand_theta = center.theta + dtheta
-                for dx in (-0.08, -0.04, 0.0, 0.04, 0.08):
-                    for dy in (-0.08, -0.04, 0.0, 0.04, 0.08):
-                        cand = Pose2D(center.x + dx, center.y + dy, cand_theta)
-                        score = self._score_pose(cand, a_sub, r_sub, field)
-                        if score > best_score:
-                            best_score = score
-                            best_pose = cand
+        dxs = np.array((-0.18, -0.09, 0.0, 0.09, 0.18), dtype=np.float32)
+        dys = np.array((-0.18, -0.09, 0.0, 0.09, 0.18), dtype=np.float32)
+        dthetas = np.array((-0.42, -0.28, -0.15, -0.06, 0.0, 0.06, 0.15, 0.28, 0.42), dtype=np.float32)
 
-        # Fine local refinement around best match
-        refine_center = best_pose
-        for dtheta in (-0.03, -0.015, 0.0, 0.015, 0.03):
-            cand_theta = refine_center.theta + dtheta
-            for dx in (-0.02, 0.0, 0.02):
-                for dy in (-0.02, 0.0, 0.02):
-                    cand = Pose2D(refine_center.x + dx, refine_center.y + dy, cand_theta)
-                    score = self._score_pose(cand, a_sub, r_sub, field)
-                    if score > best_score:
-                        best_score = score
-                        best_pose = cand
+        cand_x, cand_y, cand_t = [], [], []
+        for c in centers:
+            gt, gx, gy = np.meshgrid(c.theta + dthetas, c.x + dxs, c.y + dys, indexing="ij")
+            cand_t.append(gt.ravel())
+            cand_x.append(gx.ravel())
+            cand_y.append(gy.ravel())
+
+        xs_arr = np.concatenate(cand_x)
+        ys_arr = np.concatenate(cand_y)
+        ts_arr = np.concatenate(cand_t)
+        scores = self._score_candidates(xs_arr, ys_arr, ts_arr, a_sub, r_sub, field)
+        idx = int(np.argmax(scores))
+        if float(scores[idx]) > best_score:
+            best_score = float(scores[idx])
+            best_pose = Pose2D(float(xs_arr[idx]), float(ys_arr[idx]), float(ts_arr[idx]))
+
+        # Fine 2cm / 0.015rad refinement around best match
+        fdxs = np.array((-0.04, -0.02, 0.0, 0.02, 0.04), dtype=np.float32)
+        fdys = np.array((-0.04, -0.02, 0.0, 0.02, 0.04), dtype=np.float32)
+        fdts = np.array((-0.04, -0.02, 0.0, 0.02, 0.04), dtype=np.float32)
+        gt, gx, gy = np.meshgrid(best_pose.theta + fdts, best_pose.x + fdxs, best_pose.y + fdys, indexing="ij")
+        fscores = self._score_candidates(gx.ravel(), gy.ravel(), gt.ravel(), a_sub, r_sub, field)
+        fidx = int(np.argmax(fscores))
+        if float(fscores[fidx]) > best_score:
+            best_score = float(fscores[fidx])
+            best_pose = Pose2D(float(gx.ravel()[fidx]), float(gy.ravel()[fidx]), float(gt.ravel()[fidx]))
 
         # Require meaningful LiDAR improvement over staying still (stops box-spin drift)
         min_gain = max(1.5, 0.02 * len(a_sub))
@@ -261,13 +306,17 @@ class OccupancyGridSLAM:
             hy_v = hy[in_bounds]
             free_mask[hy_v, hx_v] = 0
 
-            # Only grow/update map strongly when LiDAR confirms actual physical movement
+            # Protect confirmed walls (>= 1.8) from accidental erasure while still clearing open space
             free_step = 0.28 if (actually_moved or self.scan_count <= 5) else 0.08
             hit_step = 0.85 if (actually_moved or self.scan_count <= 5) else 0.20
 
-            self.log_odds[free_mask == 1] -= free_step
+            free_cells = free_mask == 1
+            soft_cells = free_cells & (self.log_odds < 1.8)
+            confirmed_walls = free_cells & (self.log_odds >= 1.8)
+            self.log_odds[soft_cells] -= free_step
+            self.log_odds[confirmed_walls] -= 0.015
             self.log_odds[hy_v, hx_v] += hit_step
-            np.clip(self.log_odds, -4.5, 8.0, out=self.log_odds)
+            np.clip(self.log_odds, -5.0, 12.0, out=self.log_odds)
 
             return Pose2D(pose.x, pose.y, pose.theta)
 
@@ -330,25 +379,25 @@ class OccupancyGridSLAM:
             kernel = np.ones((2, 2), dtype=np.uint8)
             occ_clean = cv2.dilate(occ_u8, kernel, iterations=1)
 
-            # Determine tight crop around explored area with generous margin
+            # Keep a world-anchored viewport that only expands when walls/rover approach edges
             rx, ry = self.world_to_grid(self.pose.x, self.pose.y)
             ys, xs = np.where(explored | (occ_clean > 0))
             if len(xs) > 10:
-                pad = int(1.4 / self.resolution)
-                x0 = max(0, min(int(xs.min()), rx) - pad)
-                x1 = min(self.size_cells, max(int(xs.max()), rx) + pad)
-                y0 = max(0, min(int(ys.min()), ry) - pad)
-                y1 = min(self.size_cells, max(int(ys.max()), ry) + pad)
-                side = max(x1 - x0, y1 - y0, int(6.0 / self.resolution))
-                cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-                x0 = max(0, min(self.size_cells - side, cx - side // 2))
-                y0 = max(0, min(self.size_cells - side, cy - side // 2))
-                x1 = min(self.size_cells, x0 + side)
-                y1 = min(self.size_cells, y0 + side)
-            else:
-                half = int(4.0 / self.resolution)
-                x0, x1 = max(0, rx - half), min(self.size_cells, rx + half)
-                y0, y1 = max(0, ry - half), min(self.size_cells, ry + half)
+                margin = int(0.8 / self.resolution)
+                req_x0 = max(0, min(self._view_x0, min(int(xs.min()), rx) - margin))
+                req_x1 = min(self.size_cells, max(self._view_x0 + self._view_side, max(int(xs.max()), rx) + margin))
+                req_y0 = max(0, min(self._view_y0, min(int(ys.min()), ry) - margin))
+                req_y1 = min(self.size_cells, max(self._view_y0 + self._view_side, max(int(ys.max()), ry) + margin))
+                side = max(self._view_side, req_x1 - req_x0, req_y1 - req_y0)
+                side = min(self.size_cells, side)
+                self._view_x0 = max(0, min(self.size_cells - side, req_x0))
+                self._view_y0 = max(0, min(self.size_cells - side, req_y0))
+                self._view_side = side
+
+            x0 = self._view_x0
+            y0 = self._view_y0
+            x1 = min(self.size_cells, x0 + self._view_side)
+            y1 = min(self.size_cells, y0 + self._view_side)
 
             crop_w = max(1, x1 - x0)
             crop_h = max(1, y1 - y0)
