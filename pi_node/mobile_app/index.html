@@ -7,7 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
 <link rel="manifest" href="/manifest.webmanifest"/>
-<link rel="icon" href="/icon.svg" type="image/svg+xml"/>
+<link rel="icon" href="/icon-192.png" type="image/png"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Rover Control</title>
 <style>
   :root {
@@ -187,7 +188,8 @@
 </div>
 
 <script>
-const defaultHost = location.hostname || '10.207.239.168';
+const isBundledApk = location.protocol === 'file:';
+const defaultHost = (isBundledApk || !location.hostname) ? 'roverpi.local' : location.hostname;
 let piHost = localStorage.getItem('rover_pi_host') || defaultHost;
 let camUrl = localStorage.getItem('rover_cam_url') || '';
 let ws = null;
@@ -196,6 +198,18 @@ let safetyOn = true;
 let lidarOffset = 180;
 let viewMode = 'radar';
 let latestScan = { angles: [], ranges: [] };
+
+window.onPiDiscovered = (ip) => {
+  if (!ip) return;
+  if (!localStorage.getItem('rover_pi_host') || piHost === 'roverpi.local') {
+    piHost = ip;
+    if (!ws || ws.readyState !== WebSocket.OPEN) connectWs();
+  }
+};
+
+if (!isBundledApk && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 
 function normalizeWsUrl(val) {
   let s = (val || '').trim();
