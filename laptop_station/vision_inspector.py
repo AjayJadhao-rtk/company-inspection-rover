@@ -62,6 +62,11 @@ class VisionInspector:
         self.dataset_dir: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "training_dataset", "images")
         self.dataset_count: int = 0
         self._last_dataset_ts: float = 0.0
+        self._rec_writer: Optional[cv2.VideoWriter] = None
+        self._rec_filename: Optional[str] = None
+        self._rec_start_ts: float = 0.0
+        self._rec_last_frame_ts: float = 0.0
+        self.last_recording_filename: Optional[str] = None
         self._yolo = None
         self._onnx_net = None
         self._hog = None
@@ -378,7 +383,56 @@ class VisionInspector:
                 with self._lock:
                     self._latest_jpeg = buf.tobytes()
 
+            with self._lock:
+                if self._rec_writer is not None:
+                    now_r = time.time()
+                    if now_r - self._rec_last_frame_ts >= 0.095:
+                        self._rec_writer.write(annotated)
+                        self._rec_last_frame_ts = now_r
+
             time.sleep(0.08)
+
+    def start_recording(self, output_dir: str) -> str:
+        with self._lock:
+            if self._rec_writer is not None and self._rec_filename:
+                return self._rec_filename
+            os.makedirs(output_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            fname = f"rover_rec_{ts}.mp4"
+            fpath = os.path.join(output_dir, fname)
+            writer = cv2.VideoWriter(fpath, cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 360))
+            if not writer.isOpened():
+                writer.release()
+                fname = f"rover_rec_{ts}.avi"
+                fpath = os.path.join(output_dir, fname)
+                writer = cv2.VideoWriter(fpath, cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (640, 360))
+            self._rec_writer = writer
+            self._rec_filename = fname
+            self._rec_start_ts = time.time()
+            self._rec_last_frame_ts = 0.0
+            return fname
+
+    def stop_recording(self) -> Optional[str]:
+        with self._lock:
+            if self._rec_writer is None:
+                return self.last_recording_filename
+            try:
+                self._rec_writer.release()
+            except Exception:
+                pass
+            finished = self._rec_filename
+            self._rec_writer = None
+            self._rec_filename = None
+            self._rec_start_ts = 0.0
+            if finished:
+                self.last_recording_filename = finished
+            return finished
+
+    def get_recording_status(self) -> Tuple[bool, Optional[str], int, Optional[str]]:
+        with self._lock:
+            active = self._rec_writer is not None
+            dur = int(time.time() - self._rec_start_ts) if active and self._rec_start_ts > 0 else 0
+            return active, self._rec_filename, dur, self.last_recording_filename
 
     def get_latest_jpeg(self) -> bytes:
         with self._lock:

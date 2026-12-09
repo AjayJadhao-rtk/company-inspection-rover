@@ -64,6 +64,7 @@
     border: 1px solid var(--border); background: rgba(9,13,22,0.78); color: var(--muted); cursor: pointer;
   }
   .tab.active { color: var(--text); border-color: var(--accent); }
+  .tab.rec-on { color: #fff; background: rgba(220,38,38,0.88); border-color: #ef4444; }
   .telemetry-overlay {
     position: absolute; bottom: 8px; left: 10px; right: 10px;
     display: flex; justify-content: space-between; font-size: 11px; color: var(--muted);
@@ -145,9 +146,10 @@
     <div class="view-tabs">
       <button id="tabRadar" class="tab active" onclick="setView('radar')">LiDAR</button>
       <button id="tabCam" class="tab" onclick="setView('cam')">Camera</button>
+      <button id="recBtn" class="tab" onclick="toggleMobileRecord()">&#9679; Rec</button>
     </div>
     <canvas id="radar"></canvas>
-    <img id="camView" alt="Camera"/>
+    <img id="camView" crossorigin="anonymous" alt="Camera"/>
     <div class="telemetry-overlay">
       <span id="pwmTxt">PWM: 0, 0</span>
       <span id="ardTxt">Mega: --</span>
@@ -507,8 +509,8 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'd' || e.key === 'ArrowRight') joyVector = { x: 1, y: 0 };
   else if (e.key === ' ') { emergencyStop(); return; }
   else return;
-  sendJoy();
-  if (!driveLoop) driveLoop = setInterval(sendJoy, 120);
+  sendJoy(true);
+  if (!driveLoop) driveLoop = setInterval(() => sendJoy(false), 150);
 });
 document.addEventListener('keyup', (e) => {
   if (['w','a','s','d','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
@@ -516,6 +518,87 @@ document.addEventListener('keyup', (e) => {
     resetStick();
   }
 });
+
+let mobRec = null, mobRecTimer = null, mobRecSecs = 0, mobRecLoop = null, mobChunks = [];
+function saveBlobRecording(blob, fname) {
+  if (window.AndroidBridge && window.AndroidBridge.saveRecording) {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const b64 = String(reader.result || '').split(',')[1] || '';
+      if (b64) window.AndroidBridge.saveRecording(b64, fname);
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 1000);
+}
+
+function toggleMobileRecord() {
+  const btn = document.getElementById('recBtn');
+  if (mobRec) {
+    clearInterval(mobRecTimer); mobRecTimer = null;
+    clearInterval(mobRecLoop); mobRecLoop = null;
+    try { mobRec.stop(); } catch (_) {}
+    mobRec = null;
+    btn.className = 'tab';
+    btn.textContent = '\u25CF Rec';
+    return;
+  }
+  if (viewMode !== 'cam') setView('cam');
+  const activeCam = camUrl || `http://${((piHost || '').replace(/^ws:\/\//,'').split(':')[0].split('.').slice(0,3).join('.') || '10.24.245')}.215:8080/video`;
+  const shotBase = activeCam.replace(/\/video(\?.*)?$/, '/shot.jpg');
+  const cvs = document.createElement('canvas');
+  cvs.width = 640; cvs.height = 360;
+  const ctx = cvs.getContext('2d');
+  const stream = cvs.captureStream ? cvs.captureStream(10) : null;
+  if (!stream || typeof MediaRecorder === 'undefined') {
+    alert('Video recording is not supported on this WebView/browser.');
+    return;
+  }
+  const mime = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4'
+    : (MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm');
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  mobChunks = [];
+  mobRec = new MediaRecorder(stream, { mimeType: mime });
+  mobRec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) mobChunks.push(ev.data); };
+  mobRec.onstop = () => {
+    const blob = new Blob(mobChunks, { type: mime });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    saveBlobRecording(blob, `rover_rec_${ts}.${ext}`);
+  };
+  mobRec.start(500);
+  mobRecSecs = 0;
+  btn.className = 'tab rec-on';
+  btn.textContent = '\u25A0 Stop (0s)';
+  mobRecTimer = setInterval(() => {
+    mobRecSecs++;
+    btn.textContent = `\u25A0 Stop (${mobRecSecs}s)`;
+  }, 1000);
+  let busy = false;
+  mobRecLoop = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const resp = await fetch(shotBase + '?t=' + Date.now(), { mode: 'cors' });
+      const bmp = await createImageBitmap(await resp.blob());
+      ctx.drawImage(bmp, 0, 0, cvs.width, cvs.height);
+      bmp.close();
+    } catch (_) {
+      try {
+        const imgEl = document.getElementById('camView');
+        if (imgEl && imgEl.naturalWidth > 0) ctx.drawImage(imgEl, 0, 0, cvs.width, cvs.height);
+      } catch (_) {}
+    } finally {
+      busy = false;
+    }
+  }, 100);
+}
 
 function emergencyStop() {
   autoOn = false;

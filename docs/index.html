@@ -30,7 +30,7 @@
   button.success { background: var(--green); color: #052e16; }
   button.danger { background: var(--red); }
   .dpad { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; justify-content: center; margin: 4px 0; }
-  .dpad button { height: 48px; font-size: 14px; }
+  .dpad button { height: 48px; font-size: 14px; touch-action: none; }
   .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; font-size: 13px; }
   .stat { background: #0f172a; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
   .stat span { display: block; color: var(--muted); font-size: 11px; }
@@ -92,13 +92,13 @@
     <h2>Rover Controls (WASD / Arrows)</h2>
     <div class="dpad">
       <div></div>
-      <button onmousedown="drive(180,180)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()" ontouchcancel="stopRover()">FWD</button>
+      <button onpointerdown="drive(180,180)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">FWD</button>
       <div></div>
-      <button onmousedown="drive(-245,245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-245,245)" ontouchend="stopRover()" ontouchcancel="stopRover()">LEFT</button>
+      <button onpointerdown="drive(-245,245)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">LEFT</button>
       <button class="danger" onclick="stopRover()">STOP</button>
-      <button onmousedown="drive(245,-245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(245,-245)" ontouchend="stopRover()" ontouchcancel="stopRover()">RIGHT</button>
+      <button onpointerdown="drive(245,-245)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">RIGHT</button>
       <div></div>
-      <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()" ontouchcancel="stopRover()">REV</button>
+      <button onpointerdown="drive(-170,-170)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">REV</button>
       <div></div>
     </div>
     <div class="row">
@@ -109,6 +109,10 @@
     <div class="row">
       <button id="patrolBtn" style="flex:1" onclick="togglePatrol()">Start Autonomous Patrol (90s)</button>
       <button id="dsBtn" class="secondary" onclick="toggleDataset()">Training Capture: OFF</button>
+    </div>
+    <div class="row">
+      <button id="recBtn" class="secondary" style="flex:1" onclick="toggleRecord()">Record Video: OFF</button>
+      <span id="recLink" style="font-size:12px;"></span>
     </div>
     <div class="row">
       <button id="followBtn" class="secondary" style="flex:1" onclick="toggleBehavior('follow')">Follow Person: OFF</button>
@@ -132,7 +136,7 @@ const params = new URLSearchParams(location.search);
 let BASE = (params.get('server') || localStorage.getItem('rover_base_url') || 'http://10.207.239.131:8000').replace(/\/+$/, '');
 document.getElementById('baseUrl').value = BASE;
 
-let autoMode = false, patrolMode = false, behaviorMode = 'manual', safetyOn = true, dsOn = false, lidarDeg = 180, activeKey = null;
+let autoMode = false, patrolMode = false, behaviorMode = 'manual', safetyOn = true, dsOn = false, recOn = false, lidarDeg = 180, activeKey = null;
 
 function applyBaseUrl() {
   BASE = (document.getElementById('baseUrl').value || '').trim().replace(/\/+$/, '');
@@ -171,6 +175,14 @@ async function togglePatrol() {
   await post('/api/patrol', {enabled: !patrolMode, duration_sec: 90, company_name: name});
 }
 async function toggleDataset() { await post('/api/dataset', {enabled: !dsOn}); }
+async function toggleRecord() {
+  const res = await post('/api/record', {enabled: !recOn});
+  recOn = !!res.recording;
+  if (!recOn && res.url) {
+    document.getElementById('recLink').innerHTML =
+      `<a href="${BASE}${res.url}" download style="color:#60a5fa;font-weight:600;">Download ${res.filename}</a>`;
+  }
+}
 async function toggleBehavior(mode) {
   const next = (behaviorMode === mode) ? 'manual' : mode;
   const dist = parseFloat(document.getElementById('maintDist').value) || 1.0;
@@ -273,6 +285,15 @@ setInterval(async () => {
     dsOn = s.dataset_capture;
     document.getElementById('dsBtn').textContent = `Training Capture: ${dsOn ? 'ON' : 'OFF'} (${s.dataset_count || 0})`;
     document.getElementById('dsBtn').className = dsOn ? 'success' : 'secondary';
+
+    recOn = !!s.recording;
+    const rBtn = document.getElementById('recBtn');
+    rBtn.textContent = recOn ? `Stop Recording (${s.recording_duration_s || 0}s)` : 'Record Video: OFF';
+    rBtn.className = recOn ? 'danger' : 'secondary';
+    if (!recOn && s.last_recording) {
+      document.getElementById('recLink').innerHTML =
+        `<a href="${BASE}/recordings/${s.last_recording}" download style="color:#60a5fa;font-weight:600;">${s.last_recording}</a>`;
+    }
 
     behaviorMode = s.behavior_mode || 'manual';
     document.getElementById('followBtn').textContent = 'Follow Person: ' + (behaviorMode === 'follow' ? 'ON' : 'OFF');

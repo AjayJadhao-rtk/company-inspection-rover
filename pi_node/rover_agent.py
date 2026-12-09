@@ -487,9 +487,14 @@ class RoverAgent:
                 if mtype == "hello":
                     self.client_roles[websocket] = str(msg.get("role", "station"))
                 elif mtype == "drive":
+                    left_cmd = int(msg.get("left", 0))
+                    right_cmd = int(msg.get("right", 0))
+                    # Ignore idle (0,0) keepalives if onboard Auto-Explore is running
+                    if self.auto_explore and left_cmd == 0 and right_cmd == 0:
+                        continue
                     self.auto_explore = False
-                    self.target_left = int(msg.get("left", 0))
-                    self.target_right = int(msg.get("right", 0))
+                    self.target_left = left_cmd
+                    self.target_right = right_cmd
                     self.last_drive_msg_ts = time.time()
                     self._apply_safety_and_drive(self.lidar.get_latest_scan())
                 elif mtype == "stop":

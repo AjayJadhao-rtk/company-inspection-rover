@@ -1,18 +1,27 @@
 package com.ajayjadhao.inspectionrover;
 
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Color;
+import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -71,6 +80,38 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void rescanCam() {
             scanLanForCamera8080();
+        }
+
+        @JavascriptInterface
+        public void saveRecording(final String base64Data, final String filename) {
+            new Thread(() -> {
+                try {
+                    byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                    String safeName = filename.replaceAll("[^a-zA-Z0-9._-]", "_");
+                    String mime = safeName.endsWith(".mp4") ? "video/mp4" : "video/webm";
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                        values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/InspectionRover");
+                        Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (uri != null) {
+                            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                                if (os != null) os.write(bytes);
+                            }
+                        }
+                    } else {
+                        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "InspectionRover");
+                        if (!dir.exists()) dir.mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(new File(dir, safeName))) {
+                            fos.write(bytes);
+                        }
+                    }
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Saved to Downloads/InspectionRover/" + safeName, Toast.LENGTH_LONG).show());
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Save failed: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                }
+            }).start();
         }
     }
 

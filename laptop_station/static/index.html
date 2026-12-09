@@ -29,7 +29,7 @@
   button.success { background: var(--green); color: #052e16; }
   button.danger { background: var(--red); }
   .dpad { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; justify-content: center; margin: 4px 0; }
-  .dpad button { height: 48px; font-size: 14px; }
+  .dpad button { height: 48px; font-size: 14px; touch-action: none; }
   .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; font-size: 13px; }
   .stat { background: #0f172a; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); }
   .stat span { display: block; color: var(--muted); font-size: 11px; }
@@ -84,13 +84,13 @@
     <h2>Rover Controls (WASD / Arrows)</h2>
     <div class="dpad">
       <div></div>
-      <button onmousedown="drive(180,180)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(180,180)" ontouchend="stopRover()" ontouchcancel="stopRover()">FWD</button>
+      <button onpointerdown="drive(180,180)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">FWD</button>
       <div></div>
-      <button onmousedown="drive(-245,245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-245,245)" ontouchend="stopRover()" ontouchcancel="stopRover()">LEFT</button>
+      <button onpointerdown="drive(-245,245)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">LEFT</button>
       <button class="danger" onclick="stopRover()">STOP</button>
-      <button onmousedown="drive(245,-245)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(245,-245)" ontouchend="stopRover()" ontouchcancel="stopRover()">RIGHT</button>
+      <button onpointerdown="drive(245,-245)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">RIGHT</button>
       <div></div>
-      <button onmousedown="drive(-170,-170)" onmouseup="stopRover()" onmouseleave="stopRover()" ontouchstart="drive(-170,-170)" ontouchend="stopRover()" ontouchcancel="stopRover()">REV</button>
+      <button onpointerdown="drive(-170,-170)" onpointerup="stopRover()" onpointercancel="stopRover()" onpointerleave="stopRover()">REV</button>
       <div></div>
     </div>
     <div class="row">
@@ -101,6 +101,10 @@
     <div class="row">
       <button id="patrolBtn" style="flex:1" onclick="togglePatrol()">Start Autonomous Patrol (90s)</button>
       <button id="dsBtn" class="secondary" onclick="toggleDataset()">Training Capture: OFF</button>
+    </div>
+    <div class="row">
+      <button id="recBtn" class="secondary" style="flex:1" onclick="toggleRecord()">Record Video: OFF</button>
+      <span id="recLink" style="font-size:12px;"></span>
     </div>
     <div class="row">
       <button id="followBtn" class="secondary" style="flex:1" onclick="toggleBehavior('follow')">Follow Person: OFF</button>
@@ -125,6 +129,7 @@ let patrolMode = false;
 let behaviorMode = 'manual';
 let safetyOn = true;
 let dsOn = false;
+let recOn = false;
 let lidarDeg = 180;
 let activeKey = null;
 
@@ -173,6 +178,15 @@ async function togglePatrol() {
 async function toggleDataset() {
   const res = await post('/api/dataset', {enabled: !dsOn});
   dsOn = res.dataset_capture;
+}
+
+async function toggleRecord() {
+  const res = await post('/api/record', {enabled: !recOn});
+  recOn = !!res.recording;
+  if (!recOn && res.url) {
+    document.getElementById('recLink').innerHTML =
+      `<a href="${res.url}" download style="color:#60a5fa;font-weight:600;">Download ${res.filename}</a>`;
+  }
 }
 
 async function toggleBehavior(mode) {
@@ -294,6 +308,15 @@ setInterval(async () => {
     const dBtn = document.getElementById('dsBtn');
     dBtn.textContent = `Training Capture: ${dsOn ? 'ON' : 'OFF'} (${s.dataset_count || 0})`;
     dBtn.className = dsOn ? 'success' : 'secondary';
+
+    recOn = !!s.recording;
+    const rBtn = document.getElementById('recBtn');
+    rBtn.textContent = recOn ? `Stop Recording (${s.recording_duration_s || 0}s)` : 'Record Video: OFF';
+    rBtn.className = recOn ? 'danger' : 'secondary';
+    if (!recOn && s.last_recording) {
+      document.getElementById('recLink').innerHTML =
+        `<a href="/recordings/${s.last_recording}" download style="color:#60a5fa;font-weight:600;">${s.last_recording}</a>`;
+    }
 
     behaviorMode = s.behavior_mode || 'manual';
     const fBtn = document.getElementById('followBtn');

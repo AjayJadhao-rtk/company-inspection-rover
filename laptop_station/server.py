@@ -39,6 +39,7 @@ log = logging.getLogger("laptop_station")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORTS_DIR = os.path.join(BASE_DIR, "reports")
+RECORDINGS_DIR = os.path.join(REPORTS_DIR, "recordings")
 SNAPSHOTS_DIR = os.path.join(REPORTS_DIR, "snapshots")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
@@ -78,6 +79,10 @@ class DatasetReq(BaseModel):
     enabled: bool
 
 
+class RecordReq(BaseModel):
+    enabled: bool
+
+
 class ModeReq(BaseModel):
     mode: str  # "manual" | "auto" | "patrol" | "follow" | "maintain"
     maintain_dist_m: Optional[float] = None
@@ -113,6 +118,7 @@ class RoverStationState:
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
         self._last_manual_drive_ts = 0.0
+        self._sent_idle_stop = True
         self.latest_angles: List[float] = []
         self.latest_ranges: List[float] = []
         self.mission_start_ts = time.time()
@@ -516,6 +522,7 @@ class RoverStationState:
 
                         auto_cmd = self._step_patrol_and_auto(angles, ranges)
                         if auto_cmd is not None:
+                            self._sent_idle_stop = False
                             await self.send_drive_to_pi(auto_cmd[0], auto_cmd[1])
                         else:
                             if (
@@ -523,7 +530,12 @@ class RoverStationState:
                                 and (time.time() - self._last_manual_drive_ts) > 0.70
                             ):
                                 self.target_motors = (0, 0)
-                            await self.send_drive_to_pi(self.target_motors[0], self.target_motors[1])
+                            if self.target_motors != (0, 0):
+                                self._sent_idle_stop = False
+                                await self.send_drive_to_pi(self.target_motors[0], self.target_motors[1])
+                            elif not self._sent_idle_stop:
+                                self._sent_idle_stop = True
+                                await self.send_drive_to_pi(0, 0)
             except Exception as exc:
                 self.pi_connected = False
                 self.arduino_connected = False
@@ -552,6 +564,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     finally:
         bg_task.cancel()
         state.lora_gw.close()
+        state.inspector.stop_recording()
         state.inspector.stop()
 
 
@@ -574,6 +587,7 @@ def api_status() -> JSONResponse:
     assert state is not None
     pose = state.slam.get_pose()
     events = state.inspector.get_events()
+    rec_active, rec_file, rec_dur_s, last_rec = state.inspector.get_recording_status()
     return JSONResponse({
         "simulate": state.simulate,
         "pi_url": state.pi_url,
@@ -593,6 +607,10 @@ def api_status() -> JSONResponse:
         "lidar_offset_deg": state.lidar_offset_deg,
         "dataset_capture": state.inspector.capture_dataset,
         "dataset_count": state.inspector.dataset_count,
+        "recording": rec_active,
+        "recording_file": rec_file,
+        "recording_duration_s": rec_dur_s,
+        "last_recording": last_rec,
         "min_front_m": round(state.min_front_m, 2) if state.min_front_m is not None else None,
         "ultra_cm": round(state.ultra_cm, 1) if state.ultra_cm is not None else None,
         "imu_yaw_deg": round(state.imu_yaw_deg, 1) if state.imu_yaw_deg is not None else None,
@@ -649,6 +667,7 @@ async def api_drive(req: DriveReq) -> Dict[str, object]:
     state.behavior_mode = "manual"
     state.inspector.person_only_mode = False
     state._last_manual_drive_ts = time.time()
+    state._sent_idle_stop = (req.left == 0 and req.right == 0)
     await state.send_drive_to_pi(req.left, req.right)
     return {"ok": True, "motors": list(state.target_motors)}
 
@@ -740,6 +759,40 @@ def api_dataset(req: DatasetReq) -> Dict[str, object]:
     assert state is not None
     state.inspector.capture_dataset = req.enabled
     return {"ok": True, "dataset_capture": state.inspector.capture_dataset, "dataset_count": state.inspector.dataset_count}
+
+
+@app.post("/api/record")
+def api_record(req: RecordReq) -> Dict[str, object]:
+    assert state is not None
+    if req.enabled:
+        fname = state.inspector.start_recording(RECORDINGS_DIR)
+        return {"ok": True, "recording": True, "filename": fname, "url": f"/recordings/{fname}"}
+    fname = state.inspector.stop_recording()
+    return {
+        "ok": True,
+        "recording": False,
+        "filename": fname,
+        "url": f"/recordings/{fname}" if fname else None,
+    }
+
+
+@app.get("/api/recordings")
+def api_recordings() -> Dict[str, object]:
+    os.makedirs(RECORDINGS_DIR, exist_ok=True)
+    files = sorted(
+        (f for f in os.listdir(RECORDINGS_DIR) if f.endswith((".mp4", ".avi"))),
+        reverse=True,
+    )
+    return {"files": files}
+
+
+@app.get("/recordings/{filename}")
+def get_recording(filename: str) -> FileResponse:
+    safe_name = os.path.basename(filename)
+    path = os.path.join(RECORDINGS_DIR, safe_name)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Recording not found")
+    return FileResponse(path, filename=safe_name)
 
 
 @app.post("/api/pi")
