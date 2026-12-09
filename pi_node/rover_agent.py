@@ -881,6 +881,14 @@ class RemoteTunnelManager:
                 f.write(url + "\n")
         except Exception:
             pass
+        # Wait briefly until edge DNS propagates so phones don't cache NXDOMAIN
+        for _ in range(7):
+            try:
+                with urllib.request.urlopen(f"{url}/api/info", timeout=3) as chk:
+                    if chk.status == 200:
+                        break
+            except Exception:
+                time.sleep(2.0)
         payload = json.dumps({"url": url, "ts": time.time(), "host": "roverpi"}).encode("utf-8")
         req = urllib.request.Request(
             f"https://ntfy.sh/{self.discovery_topic}",
