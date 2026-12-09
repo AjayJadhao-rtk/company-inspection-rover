@@ -193,6 +193,8 @@ const defaultHost = (isBundledApk || !location.hostname) ? 'roverpi.local' : loc
 let piHost = localStorage.getItem('rover_pi_host') || defaultHost;
 let camUrl = localStorage.getItem('rover_cam_url') || '';
 let ws = null;
+let reconnectTimer = null;
+let currentWsUrl = '';
 let autoOn = false;
 let safetyOn = true;
 let lidarOffset = 180;
@@ -202,8 +204,11 @@ let latestScan = { angles: [], ranges: [] };
 window.onPiDiscovered = (ip) => {
   if (!ip) return;
   if (!localStorage.getItem('rover_pi_host') || piHost === 'roverpi.local') {
+    const nextUrl = normalizeWsUrl(ip);
     piHost = ip;
-    if (!ws || ws.readyState !== WebSocket.OPEN) connectWs();
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING || currentWsUrl !== nextUrl) {
+      connectWs();
+    }
   }
 };
 
@@ -219,31 +224,49 @@ function normalizeWsUrl(val) {
 }
 
 function connectWs() {
-  if (ws) { try { ws.close(); } catch (_) {} }
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (ws) {
+    ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+    try { ws.close(); } catch (_) {}
+    ws = null;
+  }
   const url = normalizeWsUrl(piHost);
+  currentWsUrl = url;
   const pill = document.getElementById('connPill');
   pill.textContent = 'Connecting...';
   pill.className = 'pill warn';
 
-  ws = new WebSocket(url);
-  ws.onopen = () => {
+  const sock = new WebSocket(url);
+  ws = sock;
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     pill.textContent = 'Pi Online';
     pill.className = 'pill ok';
+    sendWs({ type: 'hello', role: 'mobile' });
   };
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return;
     pill.textContent = 'Offline';
     pill.className = 'pill warn';
-    setTimeout(connectWs, 2000);
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectWs, 1800);
   };
-  ws.onerror = () => { try { ws.close(); } catch (_) {} };
-  ws.onmessage = (ev) => {
+  sock.onerror = () => {
+    if (ws !== sock) return;
+    try { sock.close(); } catch (_) {}
+  };
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
     try {
       const m = JSON.parse(ev.data);
       if (m.type !== 'telemetry') return;
       safetyOn = !!m.safety_enabled;
       autoOn = !!m.auto_explore;
       updateButtons(m);
-      if (m.scan) {
+      if (m.scan && m.scan.angles && m.scan.angles.length) {
         latestScan = m.scan;
         if (viewMode === 'radar') drawRadar(m.scan);
       }
@@ -354,6 +377,7 @@ const joyKnob = document.getElementById('joyKnob');
 let activePtr = null;
 let joyVector = { x: 0, y: 0 };
 let driveLoop = null;
+let lastDriveSentMs = 0;
 
 function joyToPwm(nx, ny) {
   // nx: -1 (left)..+1 (right), ny: -1 (up/fwd)..+1 (down/rev)
@@ -371,7 +395,10 @@ function joyToPwm(nx, ny) {
   return [left, right];
 }
 
-function sendJoy() {
+function sendJoy(force) {
+  const now = performance.now();
+  if (!force && now - lastDriveSentMs < 65) return;
+  lastDriveSentMs = now;
   const [l, r] = joyToPwm(joyVector.x, joyVector.y);
   sendWs({ type: 'drive', left: l, right: r });
 }
@@ -405,13 +432,14 @@ joyBase.addEventListener('pointerdown', (e) => {
   joyBase.setPointerCapture(e.pointerId);
   if (autoOn) toggleAuto(false);
   updateStick(e.clientX, e.clientY);
-  sendJoy();
-  if (!driveLoop) driveLoop = setInterval(sendJoy, 120);
+  sendJoy(true);
+  if (!driveLoop) driveLoop = setInterval(() => sendJoy(true), 120);
 });
 
 joyBase.addEventListener('pointermove', (e) => {
   if (activePtr !== e.pointerId) return;
   updateStick(e.clientX, e.clientY);
+  sendJoy(false);
 });
 
 joyBase.addEventListener('pointerup', (e) => { if (activePtr === e.pointerId) resetStick(); });

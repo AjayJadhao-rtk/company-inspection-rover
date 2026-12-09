@@ -356,6 +356,8 @@ class RoverAgent:
         self.lora_port_override = lora_port_override
         self.simulate = simulate
         self.clients: Set[Any] = set()
+        self.client_roles: dict[Any, str] = {}
+        self._telemetry_tick = 0
         self.target_left = 0
         self.target_right = 0
         self.last_drive_msg_ts = 0.0
@@ -462,6 +464,7 @@ class RoverAgent:
         peer = websocket.remote_address
         log.info("Base station connected: %s", peer)
         self.clients.add(websocket)
+        self.client_roles[websocket] = "station"
         try:
             async for raw in websocket:
                 try:
@@ -470,11 +473,14 @@ class RoverAgent:
                     continue
 
                 mtype = msg.get("type")
-                if mtype == "drive":
+                if mtype == "hello":
+                    self.client_roles[websocket] = str(msg.get("role", "station"))
+                elif mtype == "drive":
                     self.auto_explore = False
                     self.target_left = int(msg.get("left", 0))
                     self.target_right = int(msg.get("right", 0))
                     self.last_drive_msg_ts = time.time()
+                    self._apply_safety_and_drive(self.lidar.get_latest_scan())
                 elif mtype == "stop":
                     self.auto_explore = False
                     self.target_left = 0
@@ -502,6 +508,7 @@ class RoverAgent:
             pass
         finally:
             self.clients.discard(websocket)
+            self.client_roles.pop(websocket, None)
             log.info("Base station disconnected: %s", peer)
             if not self.clients:
                 self.auto_explore = False
@@ -580,7 +587,8 @@ class RoverAgent:
             )
 
             if self.clients:
-                payload = {
+                self._telemetry_tick += 1
+                base_payload = {
                     "type": "telemetry",
                     "ts": time.time(),
                     "arduino_connected": self.arduino.connected,
@@ -593,20 +601,46 @@ class RoverAgent:
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
-                    "scan": {
-                        "angles": scan.angles if scan else [],
-                        "ranges": scan.ranges if scan else [],
-                    },
                 }
-                data = json.dumps(payload)
-                stale = []
-                for ws in list(self.clients):
+                station_data: Optional[str] = None
+                mobile_data: Optional[str] = None
+
+                async def _send_one(ws_client: Any, raw_msg: str) -> Optional[Any]:
                     try:
-                        await ws.send(data)
+                        await asyncio.wait_for(ws_client.send(raw_msg), timeout=0.45)
+                        return None
                     except Exception:
-                        stale.append(ws)
-                for ws in stale:
-                    self.clients.discard(ws)
+                        return ws_client
+
+                tasks = []
+                for ws in list(self.clients):
+                    role = self.client_roles.get(ws, "station")
+                    if role == "mobile":
+                        if mobile_data is None:
+                            mob = dict(base_payload)
+                            if scan and (self._telemetry_tick % 2 == 0):
+                                mob["scan"] = {
+                                    "angles": [round(a, 3) for a in scan.angles[::3]],
+                                    "ranges": [round(r, 2) for r in scan.ranges[::3]],
+                                }
+                            mobile_data = json.dumps(mob)
+                        tasks.append(_send_one(ws, mobile_data))
+                    else:
+                        if station_data is None:
+                            st_p = dict(base_payload)
+                            st_p["scan"] = {
+                                "angles": scan.angles if scan else [],
+                                "ranges": scan.ranges if scan else [],
+                            }
+                            station_data = json.dumps(st_p)
+                        tasks.append(_send_one(ws, station_data))
+
+                if tasks:
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    for dead in results:
+                        if dead is not None and not isinstance(dead, Exception):
+                            self.clients.discard(dead)
+                            self.client_roles.pop(dead, None)
 
             await asyncio.sleep(0.1)
 
@@ -641,6 +675,8 @@ def start_mobile_app_server(http_port: int) -> Optional[ThreadingHTTPServer]:
 
 
 async def main_async(args: argparse.Namespace) -> None:
+    http_srv = start_mobile_app_server(args.http_port)
+
     # Wait briefly on cold boot so USB-serial devices finish enumerating
     auto_arduino, auto_lidar, auto_lora = None, None, None
     if not args.simulate:
@@ -695,10 +731,16 @@ async def main_async(args: argparse.Namespace) -> None:
         except NotImplementedError:
             pass
 
-    http_srv = start_mobile_app_server(args.http_port)
-
     log.info("Starting WebSocket server on ws://0.0.0.0:%d", args.port)
-    async with websockets.serve(agent.ws_handler, "0.0.0.0", args.port, max_size=2**22):
+    async with websockets.serve(
+        agent.ws_handler,
+        "0.0.0.0",
+        args.port,
+        max_size=2**22,
+        compression=None,
+        ping_interval=15,
+        ping_timeout=15,
+    ):
         telemetry_task = asyncio.create_task(agent.telemetry_loop())
         stop_task = asyncio.create_task(stop_event.wait())
         try:
