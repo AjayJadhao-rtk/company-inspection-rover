@@ -210,6 +210,7 @@ class RoverStationState:
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._sim_pose = [0.0, 0.0, 0.0]
         self._last_stop_seq: Optional[int] = None
+        self._last_synced_cam: str = ""
         self._last_cam_discover_ts = 0.0
         self._cam_discovering = False
 
@@ -593,10 +594,18 @@ class RoverStationState:
                         await ws.send(json.dumps({"type": "auth", "pin": self.control_pin}))
                     await ws.send(json.dumps({"type": "lidar_config", "angle_offset_deg": self.lidar_offset_deg}))
                     await ws.send(json.dumps({"type": "safety", "enabled": self.safety_enabled}))
+                    self._last_synced_cam = ""
                     async for raw in ws:
                         msg = json.loads(raw)
                         if msg.get("type") != "telemetry":
                             continue
+                        cur_cam = str(self.inspector.camera_source or "")
+                        if cur_cam.startswith(("http://", "https://")) and cur_cam != self._last_synced_cam:
+                            self._last_synced_cam = cur_cam
+                            try:
+                                await ws.send(json.dumps({"type": "cam_config", "url": cur_cam}))
+                            except Exception:
+                                pass
                         stop_seq = msg.get("stop_seq")
                         if stop_seq is not None:
                             if self._last_stop_seq is not None and stop_seq != self._last_stop_seq:

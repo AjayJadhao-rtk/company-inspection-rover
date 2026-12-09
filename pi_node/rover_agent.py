@@ -615,6 +615,10 @@ class RoverAgent:
                         self.lidar.min_range_m = max(0.15, min(1.0, float(msg["min_range_m"])))
                     if "angle_offset_deg" in msg:
                         self.lidar.angle_offset_rad = math.radians(float(msg["angle_offset_deg"]))
+                elif mtype == "cam_config":
+                    raw_cam = str(msg.get("url", "")).strip()
+                    if raw_cam.startswith(("http://", "https://")) and hasattr(self, "cam_proxy") and self.cam_proxy is not None:
+                        self.cam_proxy.set_url(raw_cam)
         except websockets.ConnectionClosed:
             pass
         finally:
@@ -709,6 +713,7 @@ class RoverAgent:
                     "stop_seq": self.stop_seq,
                     "pin_required": bool(self.control_pin),
                     "remote_url": self.remote_url,
+                    "cam_available": bool(getattr(self, "cam_proxy", None) and self.cam_proxy.base_url),
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
@@ -768,6 +773,29 @@ class LanCameraProxy:
         self._cache_ts = 0.0
         self._cache_bytes = b""
 
+    def set_url(self, url: str) -> None:
+        base = url.split("?")[0].rstrip("/")
+        for suffix in ("/video", "/shot.jpg", "/videofeed"):
+            if base.endswith(suffix):
+                base = base[:-len(suffix)]
+        if base.startswith(("http://", "https://")):
+            with self._lock:
+                self.base_url = base
+                self._fail_count = 0
+            log.info("LAN camera proxy target set to: %s", base)
+
+    def _gateway_ip(self) -> Optional[str]:
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8") as f:
+                for line in f.readlines()[1:]:
+                    cols = line.strip().split()
+                    if len(cols) >= 3 and cols[1] == "00000000":
+                        hx = int(cols[2], 16)
+                        return ".".join(str((hx >> (8 * i)) & 0xFF) for i in range(4))
+        except Exception:
+            pass
+        return None
+
     def _local_prefixes(self) -> list[str]:
         prefixes: list[str] = []
         for probe_dst in (("8.8.8.8", 80), ("10.255.255.255", 1)):
@@ -793,41 +821,63 @@ class LanCameraProxy:
             pass
         return prefixes
 
+    def _probe_ip(self, ip: str) -> str:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.18)
+        try:
+            if s.connect_ex((ip, 8080)) != 0:
+                return ""
+        finally:
+            s.close()
+        try:
+            r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.6)
+            if r.status == 200 and "image" in (r.headers.get("Content-Type") or "").lower():
+                return f"http://{ip}:8080"
+        except Exception:
+            pass
+        return ""
+
+    def quick_discover(self) -> str:
+        """Check only high-probability hosts (gateway, .215, .12) with zero ARP flood."""
+        candidates: list[str] = []
+        gw = self._gateway_ip()
+        if gw:
+            candidates.append(gw)
+        for p in self._local_prefixes():
+            for pri in (215, 12, 100, 101, 2):
+                ip = f"{p}{pri}"
+                if ip not in candidates:
+                    candidates.append(ip)
+        for ip in candidates:
+            found = self._probe_ip(ip)
+            if found:
+                with self._lock:
+                    self.base_url = found
+                    self._fail_count = 0
+                log.info("Auto-discovered LAN camera for remote proxy: %s", found)
+                return found
+        return ""
+
     def discover(self) -> str:
         with self._lock:
             now = time.time()
-            if self._scanning or (now - self._last_scan_ts < 45.0 and not self.base_url):
+            if self._scanning or (now - self._last_scan_ts < 15.0 and not self.base_url):
                 return self.base_url
             self._scanning = True
             self._last_scan_ts = now
         try:
+            fast = self.quick_discover()
+            if fast:
+                return fast
             candidates: list[str] = []
             for p in self._local_prefixes():
-                for pri in (215, 12, 100, 101, 2):
-                    candidates.append(f"{p}{pri}")
                 for h in range(1, 255):
                     ip = f"{p}{h}"
                     if ip not in candidates:
                         candidates.append(ip)
 
-            def probe(ip: str) -> str:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.15)
-                try:
-                    if s.connect_ex((ip, 8080)) != 0:
-                        return ""
-                finally:
-                    s.close()
-                try:
-                    r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.6)
-                    if r.status == 200 and "image" in (r.headers.get("Content-Type") or "").lower():
-                        return f"http://{ip}:8080"
-                except Exception:
-                    pass
-                return ""
-
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                for found in ex.map(probe, candidates):
+                for found in ex.map(self._probe_ip, candidates):
                     if found:
                         with self._lock:
                             self.base_url = found
@@ -1185,6 +1235,9 @@ async def main_async(args: argparse.Namespace) -> None:
         simulate=args.simulate,
         control_pin=args.pin,
     )
+    agent.cam_proxy = cam_proxy  # type: ignore[attr-defined]
+    if not args.simulate:
+        threading.Thread(target=cam_proxy.quick_discover, daemon=True).start()
     http_srv = start_mobile_app_server(args.http_port, agent=agent, cam_proxy=cam_proxy)
 
     stop_event = asyncio.Event()

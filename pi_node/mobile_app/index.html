@@ -160,6 +160,7 @@
     </div>
     <canvas id="radar"></canvas>
     <img id="camView" crossorigin="anonymous" alt="Camera"/>
+    <div id="camMsg" style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;text-align:center;padding:18px;font-size:12px;color:var(--muted);pointer-events:none;">Waiting for camera... Start IP Webcam (:8080) on Rover Phone</div>
     <div class="telemetry-overlay">
       <span id="pwmTxt">PWM: 0, 0</span>
       <span id="ardTxt">Mega: --</span>
@@ -603,16 +604,23 @@ function stopCamPolling() {
 function startCamPolling(shotUrl) {
   stopCamPolling();
   const cam = document.getElementById('camView');
+  const msg = document.getElementById('camMsg');
   if (!cam || viewMode !== 'cam') return;
+  if (msg) msg.style.display = 'flex';
   const loadNext = () => {
     if (viewMode !== 'cam') return;
     cam.src = shotUrl + '?t=' + Date.now();
   };
   cam.onload = () => {
+    if (msg) msg.style.display = 'none';
     if (viewMode !== 'cam') return;
     camPollTimer = setTimeout(loadNext, 75);
   };
   cam.onerror = () => {
+    if (msg) {
+      msg.textContent = 'Camera offline - start IP Webcam (:8080) on Rover Phone';
+      msg.style.display = 'flex';
+    }
     if (viewMode !== 'cam') return;
     camPollTimer = setTimeout(loadNext, 450);
   };
@@ -625,10 +633,15 @@ function setView(mode) {
   document.getElementById('tabCam').className = 'tab ' + (mode === 'cam' ? 'active' : '');
   const radar = document.getElementById('radar');
   const cam = document.getElementById('camView');
+  const msg = document.getElementById('camMsg');
   stopCamPolling();
   if (mode === 'cam') {
     radar.style.display = 'none';
     cam.style.display = 'block';
+    if (msg) {
+      msg.textContent = 'Connecting to camera feed...';
+      msg.style.display = 'flex';
+    }
     const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
     const proxyShot = getHttpBase() + '/cam/shot.jpg';
     if (isRemote || !camUrl) {
@@ -637,10 +650,12 @@ function setView(mode) {
       }
       startCamPolling(proxyShot);
     } else {
+      cam.onload = () => { if (msg) msg.style.display = 'none'; };
       cam.onerror = () => { startCamPolling(proxyShot); };
       cam.src = camUrl + '?t=' + Date.now();
     }
   } else {
+    if (msg) msg.style.display = 'none';
     cam.style.display = 'none';
     cam.removeAttribute('src');
     radar.style.display = 'block';
@@ -1019,9 +1034,10 @@ function saveSettings() {
   localStorage.setItem('rover_pi_host', piHost);
   localStorage.setItem('rover_cam_url', camUrl);
   localStorage.setItem('rover_web_url', webUrl);
+  if (camUrl && !controlsLocked) sendWs({ type: 'cam_config', url: camUrl });
   closeSettings();
   connectWs();
-  if (viewMode === 'cam' && camUrl) document.getElementById('camView').src = camUrl;
+  if (viewMode === 'cam') setView('cam');
 }
 
 updateLockUi();
