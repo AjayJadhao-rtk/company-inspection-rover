@@ -137,6 +137,7 @@ class ArduinoBridge:
         self._ser: Optional[serial.Serial] = None
         self.last_cmd: Tuple[int, int] = (0, 0)
         self._last_serial_tx_ts = 0.0
+        self._stop_confirm_ticks = 0
         self.connected = False
         self.ultra_cm: Optional[float] = None
         self.imu_yaw_deg: Optional[float] = None
@@ -154,7 +155,7 @@ class ArduinoBridge:
             log.warning("Arduino serial port not found; motor commands disabled.")
             return False
         try:
-            self._ser = serial.Serial(self.port, self.baudrate, timeout=0.1)
+            self._ser = serial.Serial(self.port, self.baudrate, timeout=0.1, write_timeout=0.15)
             time.sleep(2.0)  # Arduino Mega resets on serial open
             self._ser.reset_input_buffer()
             self._rx_buf = ""
@@ -233,7 +234,11 @@ class ArduinoBridge:
         if left == 0 and right == 0:
             if self.last_cmd != (0, 0):
                 self.stop()
+            elif self._stop_confirm_ticks > 0:
+                self._stop_confirm_ticks -= 1
+                self._write_stop()
             return
+        self._stop_confirm_ticks = 0
         now = time.time()
         if (left, right) == self.last_cmd and (now - self._last_serial_tx_ts) < 0.28:
             return
@@ -254,16 +259,19 @@ class ArduinoBridge:
                 pass
             self._ser = None
 
-    def stop(self) -> None:
-        self.last_cmd = (0, 0)
-        self._last_serial_tx_ts = time.time()
+    def _write_stop(self) -> None:
         if self.simulate or not self._ser:
             return
         try:
             self._ser.write(b"S\n")
-            self._ser.flush()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Serial stop write error: %s", exc)
+
+    def stop(self) -> None:
+        self.last_cmd = (0, 0)
+        self._last_serial_tx_ts = time.time()
+        self._stop_confirm_ticks = 3
+        self._write_stop()
 
     def close(self) -> None:
         self.stop()
@@ -390,6 +398,7 @@ class RoverAgent:
         self.safety_enabled = True
         self.safety_triggered = False
         self.safety_reason = ""
+        self.stop_seq = 0
         self.auto_explore = False
         self._auto_state = "FORWARD"
         self._auto_state_until = 0.0
@@ -457,13 +466,20 @@ class RoverAgent:
         steer = max(-55, min(55, steer))
         return (155 - steer, 155 + steer)
 
+    def trigger_stop(self) -> None:
+        self.auto_explore = False
+        self.target_left = 0
+        self.target_right = 0
+        self.stop_seq += 1
+        self.arduino.stop()
+
     def _apply_safety_and_drive(self, scan: Optional[LidarScan]) -> None:
         now = time.time()
         if self.auto_explore:
             self.target_left, self.target_right = self._compute_onboard_auto(scan)
             self.last_drive_msg_ts = now
-        # Deadman timeout: if laptop/phone stops sending commands for >0.45s, stop motors quickly
-        elif now - self.last_drive_msg_ts > 0.45 and (self.target_left != 0 or self.target_right != 0):
+        # Deadman timeout: if laptop/phone stops sending commands for >0.38s, stop motors immediately
+        elif now - self.last_drive_msg_ts > 0.38 and (self.target_left != 0 or self.target_right != 0):
             self.target_left = 0
             self.target_right = 0
 
@@ -558,18 +574,12 @@ class RoverAgent:
                     continue
                 elif mtype == "lock":
                     self.authed_clients.discard(websocket)
-                    self.auto_explore = False
-                    self.target_left = 0
-                    self.target_right = 0
-                    self.arduino.stop()
+                    self.trigger_stop()
                     await websocket.send(json.dumps({"type": "auth_status", "locked": True, "pin_required": require_pin}))
                     continue
                 elif mtype == "stop":
                     # Emergency STOP always permitted regardless of lock state
-                    self.auto_explore = False
-                    self.target_left = 0
-                    self.target_right = 0
-                    self.arduino.stop()
+                    self.trigger_stop()
                     continue
 
                 if require_pin and websocket not in self.authed_clients:
@@ -595,9 +605,7 @@ class RoverAgent:
                     self.auto_explore = bool(msg.get("enabled", False))
                     self._auto_state = "FORWARD"
                     if not self.auto_explore:
-                        self.target_left = 0
-                        self.target_right = 0
-                        self.arduino.stop()
+                        self.trigger_stop()
                 elif mtype == "zero_imu":
                     self.arduino.zero_imu()
                 elif mtype == "safety":
@@ -616,10 +624,7 @@ class RoverAgent:
             self._auth_failures.pop(websocket, None)
             log.info("Base station disconnected: %s", peer)
             if not self.clients:
-                self.auto_explore = False
-                self.target_left = 0
-                self.target_right = 0
-                self.arduino.stop()
+                self.trigger_stop()
 
     async def _check_hotplug(self) -> None:
         if self.simulate or self._hotplug_in_progress:
@@ -671,9 +676,7 @@ class RoverAgent:
             self.arduino.poll_sensors()
             lora_cmd = self.lora.poll_commands()
             if lora_cmd == "STOP":
-                self.target_left = 0
-                self.target_right = 0
-                self.arduino.stop()
+                self.trigger_stop()
                 self.safety_triggered = True
                 self.safety_reason = "lora_estop"
                 log.warning("Emergency STOP triggered via Heltec LoRa link!")
@@ -703,6 +706,7 @@ class RoverAgent:
                     "safety_stop": self.safety_triggered,
                     "safety_reason": self.safety_reason,
                     "auto_explore": self.auto_explore,
+                    "stop_seq": self.stop_seq,
                     "pin_required": bool(self.control_pin),
                     "remote_url": self.remote_url,
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
@@ -792,7 +796,7 @@ class LanCameraProxy:
     def discover(self) -> str:
         with self._lock:
             now = time.time()
-            if self._scanning or (now - self._last_scan_ts < 15.0 and not self.base_url):
+            if self._scanning or (now - self._last_scan_ts < 45.0 and not self.base_url):
                 return self.base_url
             self._scanning = True
             self._last_scan_ts = now
@@ -808,21 +812,21 @@ class LanCameraProxy:
 
             def probe(ip: str) -> str:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.20)
+                s.settimeout(0.15)
                 try:
                     if s.connect_ex((ip, 8080)) != 0:
                         return ""
                 finally:
                     s.close()
                 try:
-                    r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.8)
+                    r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.6)
                     if r.status == 200 and "image" in (r.headers.get("Content-Type") or "").lower():
                         return f"http://{ip}:8080"
                 except Exception:
                     pass
                 return ""
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=36) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 for found in ex.map(probe, candidates):
                     if found:
                         with self._lock:
@@ -1001,6 +1005,11 @@ async def build_http_response(
         "Access-Control-Allow-Origin": "*",
         "Cache-Control": "no-store",
     }
+    if clean_path == "/api/stop":
+        agent.trigger_stop()
+        body = json.dumps({"ok": True, "stop_seq": agent.stop_seq}).encode("utf-8")
+        return 200, {**cors, "Content-Type": "application/json; charset=utf-8"}, body
+
     if clean_path == "/api/info":
         body = json.dumps({
             "ok": True,
@@ -1061,6 +1070,15 @@ class _MobileAppHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         clean = self.path.split("?", 1)[0]
+        if clean == "/api/stop" and self.agent_ref is not None:
+            self.agent_ref.trigger_stop()
+            body = json.dumps({"ok": True, "stop_seq": self.agent_ref.stop_seq}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if clean == "/api/info" and self.agent_ref is not None:
             body = json.dumps({
                 "ok": True,
@@ -1120,7 +1138,6 @@ def start_mobile_app_server(
 async def main_async(args: argparse.Namespace) -> None:
     app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile_app")
     cam_proxy = LanCameraProxy()
-    threading.Thread(target=cam_proxy.discover, daemon=True).start()
 
     # Wait briefly on cold boot so USB-serial devices finish enumerating
     auto_arduino, auto_lidar, auto_lora = None, None, None

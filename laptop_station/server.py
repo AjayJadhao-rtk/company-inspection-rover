@@ -209,6 +209,7 @@ class RoverStationState:
 
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._sim_pose = [0.0, 0.0, 0.0]
+        self._last_stop_seq: Optional[int] = None
         self._last_cam_discover_ts = 0.0
         self._cam_discovering = False
 
@@ -596,6 +597,15 @@ class RoverStationState:
                         msg = json.loads(raw)
                         if msg.get("type") != "telemetry":
                             continue
+                        stop_seq = msg.get("stop_seq")
+                        if stop_seq is not None:
+                            if self._last_stop_seq is not None and stop_seq != self._last_stop_seq:
+                                self.auto_explore = False
+                                self.patrol_active = False
+                                self.behavior_mode = "manual"
+                                self.target_motors = (0, 0)
+                                self._sent_idle_stop = True
+                            self._last_stop_seq = int(stop_seq)
                         self.arduino_connected = bool(msg.get("arduino_connected", False))
                         self.lora_connected = bool(msg.get("lora_connected", self.lora_connected))
                         self.safety_enabled = bool(msg.get("safety_enabled", self.safety_enabled))

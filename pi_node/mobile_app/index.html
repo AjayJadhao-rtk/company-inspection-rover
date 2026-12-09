@@ -495,6 +495,7 @@ function connectWs() {
     pill.className = 'pill ok';
     sendWs({ type: 'hello', role: 'mobile' });
     if (sessionPin) sendWs({ type: 'auth', pin: sessionPin });
+    if (activePtr === null && !activeKey) sendWs({ type: 'stop' });
     updateLockUi();
   };
   sock.onclose = () => {
@@ -787,8 +788,11 @@ joyBase.addEventListener('pointermove', (e) => {
 
 joyBase.addEventListener('pointerup', (e) => { if (activePtr === e.pointerId) resetStick(); });
 joyBase.addEventListener('pointercancel', (e) => { if (activePtr === e.pointerId) resetStick(); });
-joyBase.addEventListener('touchend', resetStick);
-joyBase.addEventListener('touchcancel', resetStick);
+joyBase.addEventListener('lostpointercapture', () => { if (activePtr !== null) resetStick(); });
+window.addEventListener('pointerup', (e) => { if (activePtr !== null && activePtr === e.pointerId) resetStick(); });
+window.addEventListener('pointercancel', () => { if (activePtr !== null) resetStick(); });
+window.addEventListener('touchend', (e) => { if (activePtr !== null && (!e.touches || e.touches.length === 0)) resetStick(); });
+window.addEventListener('touchcancel', () => { if (activePtr !== null) resetStick(); });
 window.addEventListener('blur', resetStick);
 
 // Keyboard support for laptop / PIN entry fallback
@@ -950,6 +954,7 @@ function emergencyStop() {
   resetStick();
   sendWs({ type: 'auto', enabled: false });
   sendWs({ type: 'stop' });
+  try { fetch(getHttpBase() + '/api/stop?t=' + Date.now(), { keepalive: true }).catch(() => {}); } catch (_) {}
 }
 
 function toggleAuto(force) {
