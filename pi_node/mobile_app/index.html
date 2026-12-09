@@ -128,6 +128,16 @@
   }
   .modal-row { display: flex; gap: 8px; margin-top: 4px; }
   .modal-row .btn { flex: 1; height: 38px; }
+  .pin-dots { display: flex; justify-content: center; gap: 12px; margin: 4px 0 2px; }
+  .pin-dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #475569; background: transparent; }
+  .pin-dot.filled { background: var(--accent); border-color: var(--accent); }
+  .pin-err { min-height: 16px; font-size: 12px; color: #f87171; text-align: center; }
+  .pin-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .pin-key {
+    height: 44px; border-radius: 10px; border: 1px solid var(--border);
+    background: #0f172a; color: var(--text); font-size: 17px; font-weight: 700; cursor: pointer;
+  }
+  .pin-key:active { background: #1e293b; }
 </style>
 </head>
 <body>
@@ -135,6 +145,7 @@
   <div class="topbar">
     <div class="status-group">
       <span id="connPill" class="pill warn">Connecting...</span>
+      <button id="lockPill" class="pill warn" style="cursor:pointer" onclick="handleLockClick()">Locked</button>
       <span id="frontPill" class="pill">Front: --</span>
       <span id="usPill" class="pill">US: --</span>
       <span id="imuPill" class="pill">0&deg;</span>
@@ -175,12 +186,16 @@
   <div class="modal-card">
     <h3>Rover Connection</h3>
     <div>
-      <label>Raspberry Pi IP / WebSocket URL</label>
-      <input id="piInput" type="text" placeholder="10.207.239.168"/>
+      <label>Raspberry Pi IP / Remote URL (wss://...)</label>
+      <input id="piInput" type="text" placeholder="10.24.245.168 or wss://...trycloudflare.com"/>
+    </div>
+    <div class="modal-row">
+      <button class="btn active-blue" onclick="discoverRemoteTunnel(true)">Find Remote Rover</button>
+      <button class="btn" onclick="copyRemoteLink()">Copy Share Link</button>
     </div>
     <div>
-      <label>Camera Stream URL (optional)</label>
-      <input id="camInput" type="text" placeholder="http://10.207.239.215:8080/video"/>
+      <label>Camera Stream URL (optional - auto-proxied remotely)</label>
+      <input id="camInput" type="text" placeholder="http://10.24.245.215:8080/video"/>
     </div>
     <div>
       <label>Detailed SLAM Web Server (port 8000)</label>
@@ -197,12 +212,55 @@
   </div>
 </div>
 
+<div id="pinModal" class="modal" onclick="if(event.target===this)closePinModal()">
+  <div class="modal-card" style="max-width:300px">
+    <h3>Enter 4-Digit Control PIN</h3>
+    <div class="pin-dots">
+      <span id="pd0" class="pin-dot"></span>
+      <span id="pd1" class="pin-dot"></span>
+      <span id="pd2" class="pin-dot"></span>
+      <span id="pd3" class="pin-dot"></span>
+    </div>
+    <div id="pinErr" class="pin-err"></div>
+    <div class="pin-pad">
+      <button class="pin-key" onclick="pinTap('1')">1</button>
+      <button class="pin-key" onclick="pinTap('2')">2</button>
+      <button class="pin-key" onclick="pinTap('3')">3</button>
+      <button class="pin-key" onclick="pinTap('4')">4</button>
+      <button class="pin-key" onclick="pinTap('5')">5</button>
+      <button class="pin-key" onclick="pinTap('6')">6</button>
+      <button class="pin-key" onclick="pinTap('7')">7</button>
+      <button class="pin-key" onclick="pinTap('8')">8</button>
+      <button class="pin-key" onclick="pinTap('9')">9</button>
+      <button class="pin-key" onclick="pinClear()">Clr</button>
+      <button class="pin-key" onclick="pinTap('0')">0</button>
+      <button class="pin-key" onclick="pinBack()">&#9003;</button>
+    </div>
+    <div class="modal-row">
+      <button class="btn" onclick="closePinModal()">View Only</button>
+      <button class="btn active-blue" onclick="submitPin()">Unlock</button>
+    </div>
+  </div>
+</div>
+
 <script>
+const ROVER_DISCOVERY_TOPIC = 'company-inspection-rover-ajayjadhao-live';
 const isBundledApk = location.protocol === 'file:';
-const defaultHost = (isBundledApk || !location.hostname) ? 'roverpi.local' : location.hostname;
-let piHost = localStorage.getItem('rover_pi_host') || defaultHost;
+const isHttpsOrigin = location.protocol === 'https:';
+const defaultHost = isHttpsOrigin
+  ? `wss://${location.host}`
+  : ((isBundledApk || !location.hostname) ? 'roverpi.local' : location.hostname);
+let piHost = isHttpsOrigin ? defaultHost : (localStorage.getItem('rover_pi_host') || defaultHost);
 let camUrl = localStorage.getItem('rover_cam_url') || '';
 let webUrl = localStorage.getItem('rover_web_url') || '';
+let remoteShareUrl = localStorage.getItem('rover_remote_url') || (isHttpsOrigin ? location.origin : '');
+let controlsLocked = true;
+let pinRequired = true;
+let sessionPin = sessionStorage.getItem('rover_pin') || '';
+let pinEntry = '';
+let remoteDiscovering = false;
+let lanFailCount = 0;
+let camPollTimer = null;
 let ws = null;
 let reconnectTimer = null;
 let currentWsUrl = '';
@@ -261,8 +319,155 @@ if (!isBundledApk && 'serviceWorker' in navigator) {
 function normalizeWsUrl(val) {
   let s = (val || '').trim();
   if (!s) s = defaultHost;
+  if (s.startsWith('https://')) return 'wss://' + s.slice(8).replace(/\/+$/, '');
+  if (s.startsWith('http://')) return 'ws://' + s.slice(7).replace(/\/+$/, '');
   if (s.startsWith('ws://') || s.startsWith('wss://')) return s;
+  if (s.includes('.trycloudflare.com')) return `wss://${s}`;
   return s.includes(':') ? `ws://${s}` : `ws://${s}:8765`;
+}
+
+function getHttpBase() {
+  const u = currentWsUrl || normalizeWsUrl(piHost);
+  if (u.startsWith('wss://')) return 'https://' + u.slice(6).replace(/\/+$/, '');
+  if (u.startsWith('ws://')) return 'http://' + u.slice(5).replace(/\/+$/, '');
+  return isHttpsOrigin ? location.origin : `http://${piHost}:8765`;
+}
+
+function updateLockUi() {
+  const lp = document.getElementById('lockPill');
+  if (!lp) return;
+  if (!pinRequired) {
+    lp.textContent = 'Open';
+    lp.className = 'pill ok';
+  } else if (controlsLocked) {
+    lp.textContent = '\uD83D\uDD12 Locked';
+    lp.className = 'pill warn';
+  } else {
+    lp.textContent = '\uD83D\uDD13 Unlocked';
+    lp.className = 'pill ok';
+  }
+}
+
+function renderPinDots() {
+  for (let i = 0; i < 4; i++) {
+    const el = document.getElementById('pd' + i);
+    if (el) el.className = 'pin-dot' + (i < pinEntry.length ? ' filled' : '');
+  }
+}
+
+function openPinModal(errMsg) {
+  pinEntry = '';
+  renderPinDots();
+  document.getElementById('pinErr').textContent = errMsg || '';
+  document.getElementById('pinModal').classList.add('open');
+}
+
+function closePinModal() {
+  document.getElementById('pinModal').classList.remove('open');
+}
+
+function pinTap(d) {
+  if (pinEntry.length >= 4) return;
+  pinEntry += d;
+  document.getElementById('pinErr').textContent = '';
+  renderPinDots();
+  if (pinEntry.length === 4) submitPin();
+}
+
+function pinBack() {
+  pinEntry = pinEntry.slice(0, -1);
+  renderPinDots();
+}
+
+function pinClear() {
+  pinEntry = '';
+  document.getElementById('pinErr').textContent = '';
+  renderPinDots();
+}
+
+function submitPin() {
+  if (pinEntry.length < 4) {
+    document.getElementById('pinErr').textContent = 'Enter all 4 digits';
+    return;
+  }
+  sessionPin = pinEntry;
+  sendWs({ type: 'auth', pin: pinEntry });
+}
+
+function handleLockClick() {
+  if (!pinRequired) return;
+  if (controlsLocked) {
+    openPinModal();
+  } else {
+    sessionPin = '';
+    sessionStorage.removeItem('rover_pin');
+    sendWs({ type: 'lock' });
+  }
+}
+
+function requireUnlocked() {
+  if (!pinRequired || !controlsLocked) return true;
+  openPinModal('Enter 4-digit Control PIN to drive');
+  return false;
+}
+
+async function discoverRemoteTunnel(forceSwitch) {
+  if (remoteDiscovering) return;
+  remoteDiscovering = true;
+  const pill = document.getElementById('connPill');
+  if (forceSwitch && pill) {
+    pill.textContent = 'Finding Remote...';
+    pill.className = 'pill warn';
+  }
+  try {
+    const resp = await fetch(`https://ntfy.sh/${ROVER_DISCOVERY_TOPIC}/json?poll=1&since=12h`, { cache: 'no-store' });
+    const txt = await resp.text();
+    const lines = txt.trim().split('\n').filter(Boolean);
+    let latestUrl = '';
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const evt = JSON.parse(lines[i]);
+        const inner = evt.message ? JSON.parse(evt.message) : evt;
+        if (inner && typeof inner.url === 'string' && inner.url.startsWith('https://')) {
+          latestUrl = inner.url.replace(/\/+$/, '');
+          break;
+        }
+      } catch (_) {}
+    }
+    if (latestUrl) {
+      remoteShareUrl = latestUrl;
+      localStorage.setItem('rover_remote_url', latestUrl);
+      const nextWs = 'wss://' + latestUrl.slice(8);
+      if (forceSwitch || !ws || ws.readyState !== WebSocket.OPEN) {
+        piHost = nextWs;
+        localStorage.setItem('rover_pi_host', piHost);
+        const inp = document.getElementById('piInput');
+        if (inp) inp.value = piHost;
+        connectWs();
+      }
+    } else if (forceSwitch) {
+      alert('No active remote tunnel found yet. Ensure Pi is powered on with hotspot internet.');
+    }
+  } catch (_) {
+    if (forceSwitch) alert('Unable to reach remote discovery service.');
+  } finally {
+    remoteDiscovering = false;
+  }
+}
+
+function copyRemoteLink() {
+  const link = remoteShareUrl || (currentWsUrl.startsWith('wss://') ? 'https://' + currentWsUrl.slice(6) : '');
+  if (!link) {
+    alert('Remote share link not available yet. Wait for Pi hotspot tunnel.');
+    return;
+  }
+  if (window.AndroidBridge && window.AndroidBridge.copyText) {
+    window.AndroidBridge.copyText(link);
+  } else if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(link).then(() => alert('Copied: ' + link)).catch(() => prompt('Copy remote link:', link));
+  } else {
+    prompt('Copy remote link:', link);
+  }
 }
 
 function connectWs() {
@@ -276,25 +481,32 @@ function connectWs() {
   const url = normalizeWsUrl(piHost);
   currentWsUrl = url;
   const pill = document.getElementById('connPill');
-  pill.textContent = 'Connecting...';
+  pill.textContent = url.startsWith('wss://') ? 'Remote...' : 'Connecting...';
   pill.className = 'pill warn';
 
   const sock = new WebSocket(url);
   ws = sock;
   sock.onopen = () => {
     if (ws !== sock) return;
+    lanFailCount = 0;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
-    pill.textContent = 'Pi Online';
+    pill.textContent = url.startsWith('wss://') ? 'Remote Online' : 'Pi Online';
     pill.className = 'pill ok';
     sendWs({ type: 'hello', role: 'mobile' });
+    if (sessionPin) sendWs({ type: 'auth', pin: sessionPin });
+    updateLockUi();
   };
   sock.onclose = () => {
     if (ws !== sock) return;
+    lanFailCount++;
     pill.textContent = 'Offline';
     pill.className = 'pill warn';
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
+      if (lanFailCount >= 2 && !url.startsWith('wss://')) {
+        discoverRemoteTunnel(false);
+      }
       if (window.AndroidBridge && window.AndroidBridge.rescanPi) {
         try { window.AndroidBridge.rescanPi(); } catch (_) {}
       }
@@ -309,7 +521,39 @@ function connectWs() {
     if (ws !== sock) return;
     try {
       const m = JSON.parse(ev.data);
+      if (m.type === 'auth_status' || m.type === 'auth_result' || m.type === 'auth_required') {
+        controlsLocked = !!m.locked;
+        if (m.pin_required !== undefined) pinRequired = !!m.pin_required;
+        if (m.remote_url) {
+          remoteShareUrl = m.remote_url;
+          localStorage.setItem('rover_remote_url', m.remote_url);
+        }
+        if (m.type === 'auth_result') {
+          if (m.ok) {
+            if (sessionPin) sessionStorage.setItem('rover_pin', sessionPin);
+            closePinModal();
+          } else {
+            sessionPin = '';
+            sessionStorage.removeItem('rover_pin');
+            pinEntry = '';
+            renderPinDots();
+            document.getElementById('pinErr').textContent = m.error || 'Incorrect 4-digit PIN';
+          }
+        } else if (m.type === 'auth_required') {
+          openPinModal(m.error || 'Enter 4-digit PIN');
+        }
+        updateLockUi();
+        return;
+      }
       if (m.type !== 'telemetry') return;
+      if (m.remote_url && m.remote_url !== remoteShareUrl) {
+        remoteShareUrl = m.remote_url;
+        localStorage.setItem('rover_remote_url', m.remote_url);
+      }
+      if (m.pin_required !== undefined) {
+        pinRequired = !!m.pin_required;
+        updateLockUi();
+      }
       safetyOn = !!m.safety_enabled;
       autoOn = !!m.auto_explore;
       updateButtons(m);
@@ -349,24 +593,52 @@ function updateButtons(m) {
   safeBtn.className = 'btn ' + (safetyOn ? 'active-green' : '');
 }
 
+function stopCamPolling() {
+  if (camPollTimer) { clearTimeout(camPollTimer); camPollTimer = null; }
+  const cam = document.getElementById('camView');
+  if (cam) { cam.onload = null; cam.onerror = null; }
+}
+
+function startCamPolling(shotUrl) {
+  stopCamPolling();
+  const cam = document.getElementById('camView');
+  if (!cam || viewMode !== 'cam') return;
+  const loadNext = () => {
+    if (viewMode !== 'cam') return;
+    cam.src = shotUrl + '?t=' + Date.now();
+  };
+  cam.onload = () => {
+    if (viewMode !== 'cam') return;
+    camPollTimer = setTimeout(loadNext, 75);
+  };
+  cam.onerror = () => {
+    if (viewMode !== 'cam') return;
+    camPollTimer = setTimeout(loadNext, 450);
+  };
+  loadNext();
+}
+
 function setView(mode) {
   viewMode = mode;
   document.getElementById('tabRadar').className = 'tab ' + (mode === 'radar' ? 'active' : '');
   document.getElementById('tabCam').className = 'tab ' + (mode === 'cam' ? 'active' : '');
   const radar = document.getElementById('radar');
   const cam = document.getElementById('camView');
+  stopCamPolling();
   if (mode === 'cam') {
     radar.style.display = 'none';
     cam.style.display = 'block';
-    if (!camUrl) {
-      const h = (piHost || '').replace(/^ws:\/\//, '').split(':')[0];
-      const parts = h.split('.');
-      if (parts.length === 4) camUrl = `http://${parts[0]}.${parts[1]}.${parts[2]}.215:8080/video`;
-      if (window.AndroidBridge && window.AndroidBridge.rescanCam) {
+    const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
+    const proxyShot = getHttpBase() + '/cam/shot.jpg';
+    if (isRemote || !camUrl) {
+      if (!isRemote && window.AndroidBridge && window.AndroidBridge.rescanCam) {
         try { window.AndroidBridge.rescanCam(); } catch (_) {}
       }
+      startCamPolling(proxyShot);
+    } else {
+      cam.onerror = () => { startCamPolling(proxyShot); };
+      cam.src = camUrl + '?t=' + Date.now();
     }
-    if (camUrl) cam.src = camUrl + '?t=' + Date.now();
   } else {
     cam.style.display = 'none';
     cam.removeAttribute('src');
@@ -498,6 +770,7 @@ function resetStick() {
 
 joyBase.addEventListener('pointerdown', (e) => {
   e.preventDefault();
+  if (!requireUnlocked()) return;
   activePtr = e.pointerId;
   joyBase.setPointerCapture(e.pointerId);
   if (autoOn) toggleAuto(false);
@@ -518,18 +791,26 @@ joyBase.addEventListener('touchend', resetStick);
 joyBase.addEventListener('touchcancel', resetStick);
 window.addEventListener('blur', resetStick);
 
-// Keyboard support for laptop fallback
+// Keyboard support for laptop / PIN entry fallback
 let activeKey = null;
 document.addEventListener('keydown', (e) => {
+  if (document.getElementById('pinModal').classList.contains('open')) {
+    if (e.key >= '0' && e.key <= '9') { pinTap(e.key); }
+    else if (e.key === 'Backspace') { pinBack(); }
+    else if (e.key === 'Enter') { submitPin(); }
+    else if (e.key === 'Escape') { closePinModal(); }
+    return;
+  }
   if (document.getElementById('settingsModal').classList.contains('open')) return;
+  if (e.key === ' ') { emergencyStop(); return; }
   if (activeKey === e.key) return;
+  if (!['w','a','s','d','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) return;
+  if (!requireUnlocked()) return;
   activeKey = e.key;
   if (e.key === 'w' || e.key === 'ArrowUp') joyVector = { x: 0, y: -0.9 };
   else if (e.key === 's' || e.key === 'ArrowDown') joyVector = { x: 0, y: 0.85 };
   else if (e.key === 'a' || e.key === 'ArrowLeft') joyVector = { x: -1, y: 0 };
   else if (e.key === 'd' || e.key === 'ArrowRight') joyVector = { x: 1, y: 0 };
-  else if (e.key === ' ') { emergencyStop(); return; }
-  else return;
   sendJoy(true);
   if (!driveLoop) driveLoop = setInterval(() => sendJoy(false), 150);
 });
@@ -603,8 +884,9 @@ function toggleMobileRecord() {
     return;
   }
   if (viewMode !== 'cam') setView('cam');
-  const activeCam = camUrl || `http://${((piHost || '').replace(/^ws:\/\//,'').split(':')[0].split('.').slice(0,3).join('.') || '10.24.245')}.215:8080/video`;
-  const shotBase = activeCam.replace(/\/video(\?.*)?$/, '/shot.jpg');
+  const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
+  const proxyShot = getHttpBase() + '/cam/shot.jpg';
+  const shotBase = (isRemote || !camUrl) ? proxyShot : camUrl.replace(/\/video(\?.*)?$/, '/shot.jpg');
   const cvs = document.createElement('canvas');
   cvs.width = 640; cvs.height = 360;
   const ctx = cvs.getContext('2d');
@@ -671,16 +953,19 @@ function emergencyStop() {
 }
 
 function toggleAuto(force) {
+  if (!requireUnlocked()) return;
   autoOn = (typeof force === 'boolean') ? force : !autoOn;
   sendWs({ type: 'auto', enabled: autoOn });
 }
 
 function toggleSafety() {
+  if (!requireUnlocked()) return;
   safetyOn = !safetyOn;
   sendWs({ type: 'safety', enabled: safetyOn });
 }
 
 function rotateLidar() {
+  if (!requireUnlocked()) return;
   lidarOffset = (lidarOffset + 90) % 360;
   sendWs({ type: 'lidar_config', angle_offset_deg: lidarOffset });
 }
@@ -734,7 +1019,13 @@ function saveSettings() {
   if (viewMode === 'cam' && camUrl) document.getElementById('camView').src = camUrl;
 }
 
+updateLockUi();
 connectWs();
+if (!isHttpsOrigin) {
+  setTimeout(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) discoverRemoteTunnel(false);
+  }, 2200);
+}
 window.addEventListener('resize', () => { if (viewMode === 'radar') drawRadar(latestScan); });
 </script>
 </body>

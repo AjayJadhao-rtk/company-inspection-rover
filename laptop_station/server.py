@@ -150,9 +150,17 @@ class LidarOffsetReq(BaseModel):
 
 
 class RoverStationState:
-    def __init__(self, pi_url: str, camera_url: str, simulate: bool, lora_port: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        pi_url: str,
+        camera_url: str,
+        simulate: bool,
+        lora_port: Optional[str] = None,
+        control_pin: str = "2258",
+    ) -> None:
         self.pi_url = pi_url
         self.simulate = simulate
+        self.control_pin = control_pin
         self.lora_gw = LoRaBaseGateway(port=lora_port)
         self.pi_connected = False
         self.arduino_connected = False
@@ -565,7 +573,7 @@ class RoverStationState:
             try:
                 target_url = self.pi_url
                 parsed = urlparse(target_url)
-                if parsed.hostname and not parsed.hostname.replace(".", "").isdigit():
+                if parsed.scheme == "ws" and parsed.hostname and not parsed.hostname.replace(".", "").isdigit():
                     try:
                         infos = socket.getaddrinfo(parsed.hostname, parsed.port or 8765, socket.AF_INET, socket.SOCK_STREAM)
                         if infos:
@@ -579,6 +587,9 @@ class RoverStationState:
                     self._ws = ws
                     self.pi_connected = True
                     log.info("Connected to Pi 3!")
+                    await ws.send(json.dumps({"type": "hello", "role": "station"}))
+                    if self.control_pin:
+                        await ws.send(json.dumps({"type": "auth", "pin": self.control_pin}))
                     await ws.send(json.dumps({"type": "lidar_config", "angle_offset_deg": self.lidar_offset_deg}))
                     await ws.send(json.dumps({"type": "safety", "enabled": self.safety_enabled}))
                     async for raw in ws:
@@ -878,8 +889,15 @@ def get_recording(filename: str) -> FileResponse:
 async def api_pi(req: PiConnectReq) -> Dict[str, object]:
     assert state is not None
     raw = req.pi_url.strip()
-    if raw and "://" not in raw:
-        raw = f"ws://{raw}" if ":" in raw else f"ws://{raw}:8765"
+    if raw.startswith("https://"):
+        raw = "wss://" + raw[8:].rstrip("/")
+    elif raw.startswith("http://"):
+        raw = "ws://" + raw[7:].rstrip("/")
+    elif raw and "://" not in raw:
+        if ".trycloudflare.com" in raw:
+            raw = f"wss://{raw.rstrip('/')}"
+        else:
+            raw = f"ws://{raw}" if ":" in raw else f"ws://{raw}:8765"
     state.pi_url = raw
     if state._ws is not None:
         try:
@@ -969,8 +987,9 @@ def get_report(filename: str) -> HTMLResponse:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Company Inspection Rover Laptop Base Station")
-    parser.add_argument("--pi-ip", type=str, default="roverpi.local", help="Raspberry Pi 3 IP or hostname (default: roverpi.local)")
+    parser.add_argument("--pi-ip", type=str, default="roverpi.local", help="Raspberry Pi 3 IP, hostname, or wss:// URL")
     parser.add_argument("--pi-port", type=int, default=8765, help="Raspberry Pi WebSocket port")
+    parser.add_argument("--pin", type=str, default="2258", help="4-digit Control PIN for Pi agent")
     parser.add_argument("--lora-port", type=str, default=None, help="Heltec Base LoRa USB serial port (e.g. COM5)")
     parser.add_argument("--phone-url", type=str, default="", help="Phone IP Webcam URL (e.g. http://10.207.239.12:8080/video)")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Dashboard bind host (0.0.0.0 allows mobile + laptop access)")
@@ -983,7 +1002,20 @@ if __name__ == "__main__":
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     args = parse_args()
-    pi_ws = "" if args.simulate else (f"ws://{args.pi_ip}:{args.pi_port}" if args.pi_ip else "")
-    state = RoverStationState(pi_url=pi_ws, camera_url=args.phone_url, simulate=args.simulate, lora_port=args.lora_port)
+    if args.simulate:
+        pi_ws = ""
+    elif args.pi_ip.startswith(("ws://", "wss://")):
+        pi_ws = args.pi_ip
+    elif args.pi_ip.startswith(("http://", "https://")):
+        pi_ws = ("wss://" + args.pi_ip[8:]) if args.pi_ip.startswith("https://") else ("ws://" + args.pi_ip[7:])
+    else:
+        pi_ws = f"ws://{args.pi_ip}:{args.pi_port}" if args.pi_ip else ""
+    state = RoverStationState(
+        pi_url=pi_ws,
+        camera_url=args.phone_url,
+        simulate=args.simulate,
+        lora_port=args.lora_port,
+        control_pin=args.pin,
+    )
     log.info("Open dashboard on laptop: http://127.0.0.1:%d", args.port)
     uvicorn.run(app, host=args.host, port=args.port, loop="asyncio", log_level="warning")

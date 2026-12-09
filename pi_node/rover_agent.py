@@ -10,16 +10,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import functools
+import hmac
 import json
 import logging
 import math
 import os
+import re
+import shutil
 import signal
+import socket
 import threading
 import time
+import urllib.request
+from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import serial
 import serial.tools.list_ports
@@ -29,6 +36,9 @@ from ydlidar_reader import LidarScan, YDLidarG2Reader, min_front_distance
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 log = logging.getLogger("rover_agent")
+
+CONTROL_PIN_DEFAULT = "2258"
+DISCOVERY_TOPIC_DEFAULT = "company-inspection-rover-ajayjadhao-live"
 
 
 def _probe_is_heltec_lora(dev: str) -> bool:
@@ -356,6 +366,7 @@ class RoverAgent:
         lidar_port_override: Optional[str] = None,
         lora_port_override: Optional[str] = None,
         simulate: bool = False,
+        control_pin: str = CONTROL_PIN_DEFAULT,
     ) -> None:
         self.arduino = arduino
         self.lidar = lidar
@@ -366,8 +377,12 @@ class RoverAgent:
         self.lidar_port_override = lidar_port_override
         self.lora_port_override = lora_port_override
         self.simulate = simulate
+        self.control_pin = (control_pin or "").strip()
+        self.remote_url = ""
         self.clients: Set[Any] = set()
         self.client_roles: dict[Any, str] = {}
+        self.authed_clients: Set[Any] = set()
+        self._auth_failures: Dict[Any, Tuple[int, float]] = {}
         self._telemetry_tick = 0
         self.target_left = 0
         self.target_right = 0
@@ -476,6 +491,18 @@ class RoverAgent:
         log.info("Base station connected: %s", peer)
         self.clients.add(websocket)
         self.client_roles[websocket] = "station"
+        require_pin = bool(self.control_pin)
+        if not require_pin:
+            self.authed_clients.add(websocket)
+        try:
+            await websocket.send(json.dumps({
+                "type": "auth_status",
+                "locked": websocket not in self.authed_clients,
+                "pin_required": require_pin,
+                "remote_url": self.remote_url,
+            }))
+        except Exception:
+            pass
         try:
             async for raw in websocket:
                 try:
@@ -486,7 +513,74 @@ class RoverAgent:
                 mtype = msg.get("type")
                 if mtype == "hello":
                     self.client_roles[websocket] = str(msg.get("role", "station"))
-                elif mtype == "drive":
+                    await websocket.send(json.dumps({
+                        "type": "auth_status",
+                        "locked": websocket not in self.authed_clients,
+                        "pin_required": require_pin,
+                        "remote_url": self.remote_url,
+                    }))
+                    continue
+                elif mtype == "ping":
+                    await websocket.send(json.dumps({"type": "pong", "ts": time.time()}))
+                    continue
+                elif mtype == "auth":
+                    fails, blocked_until = self._auth_failures.get(websocket, (0, 0.0))
+                    now = time.time()
+                    if now < blocked_until:
+                        await websocket.send(json.dumps({
+                            "type": "auth_result",
+                            "ok": False,
+                            "locked": True,
+                            "error": "Too many attempts. Wait a few seconds.",
+                        }))
+                        continue
+                    pin_try = str(msg.get("pin", "")).strip()
+                    if not require_pin or hmac.compare_digest(pin_try, self.control_pin):
+                        self._auth_failures.pop(websocket, None)
+                        self.authed_clients.add(websocket)
+                        await websocket.send(json.dumps({
+                            "type": "auth_result",
+                            "ok": True,
+                            "locked": False,
+                            "remote_url": self.remote_url,
+                        }))
+                        log.info("Client unlocked controls: %s", peer)
+                    else:
+                        fails += 1
+                        wait_until = (now + 3.0) if fails >= 5 else 0.0
+                        self._auth_failures[websocket] = (0 if fails >= 5 else fails, wait_until)
+                        await websocket.send(json.dumps({
+                            "type": "auth_result",
+                            "ok": False,
+                            "locked": True,
+                            "error": "Incorrect 4-digit PIN",
+                        }))
+                    continue
+                elif mtype == "lock":
+                    self.authed_clients.discard(websocket)
+                    self.auto_explore = False
+                    self.target_left = 0
+                    self.target_right = 0
+                    self.arduino.stop()
+                    await websocket.send(json.dumps({"type": "auth_status", "locked": True, "pin_required": require_pin}))
+                    continue
+                elif mtype == "stop":
+                    # Emergency STOP always permitted regardless of lock state
+                    self.auto_explore = False
+                    self.target_left = 0
+                    self.target_right = 0
+                    self.arduino.stop()
+                    continue
+
+                if require_pin and websocket not in self.authed_clients:
+                    await websocket.send(json.dumps({
+                        "type": "auth_required",
+                        "locked": True,
+                        "error": "Enter 4-digit Control PIN to unlock",
+                    }))
+                    continue
+
+                if mtype == "drive":
                     left_cmd = int(msg.get("left", 0))
                     right_cmd = int(msg.get("right", 0))
                     # Ignore idle (0,0) keepalives if onboard Auto-Explore is running
@@ -497,11 +591,6 @@ class RoverAgent:
                     self.target_right = right_cmd
                     self.last_drive_msg_ts = time.time()
                     self._apply_safety_and_drive(self.lidar.get_latest_scan())
-                elif mtype == "stop":
-                    self.auto_explore = False
-                    self.target_left = 0
-                    self.target_right = 0
-                    self.arduino.stop()
                 elif mtype == "auto":
                     self.auto_explore = bool(msg.get("enabled", False))
                     self._auto_state = "FORWARD"
@@ -518,13 +607,13 @@ class RoverAgent:
                         self.lidar.min_range_m = max(0.15, min(1.0, float(msg["min_range_m"])))
                     if "angle_offset_deg" in msg:
                         self.lidar.angle_offset_rad = math.radians(float(msg["angle_offset_deg"]))
-                elif mtype == "ping":
-                    await websocket.send(json.dumps({"type": "pong", "ts": time.time()}))
         except websockets.ConnectionClosed:
             pass
         finally:
             self.clients.discard(websocket)
             self.client_roles.pop(websocket, None)
+            self.authed_clients.discard(websocket)
+            self._auth_failures.pop(websocket, None)
             log.info("Base station disconnected: %s", peer)
             if not self.clients:
                 self.auto_explore = False
@@ -614,6 +703,8 @@ class RoverAgent:
                     "safety_stop": self.safety_triggered,
                     "safety_reason": self.safety_reason,
                     "auto_explore": self.auto_explore,
+                    "pin_required": bool(self.control_pin),
+                    "remote_url": self.remote_url,
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
@@ -661,12 +752,317 @@ class RoverAgent:
             await asyncio.sleep(0.1)
 
 
+class LanCameraProxy:
+    """Auto-discovers local LAN IP Webcam (:8080/shot.jpg) and caches snapshots for tunnel/HTTP clients."""
+
+    def __init__(self, explicit_base: str = "") -> None:
+        self.base_url = explicit_base.rstrip("/")
+        self._lock = threading.Lock()
+        self._last_scan_ts = 0.0
+        self._scanning = False
+        self._fail_count = 0
+        self._cache_ts = 0.0
+        self._cache_bytes = b""
+
+    def _local_prefixes(self) -> list[str]:
+        prefixes: list[str] = []
+        for probe_dst in (("8.8.8.8", 80), ("10.255.255.255", 1)):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(probe_dst)
+                ip = s.getsockname()[0]
+                s.close()
+                if ip and "." in ip and not ip.startswith("127."):
+                    p = ".".join(ip.split(".")[:3]) + "."
+                    if p not in prefixes:
+                        prefixes.append(p)
+            except Exception:
+                pass
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if ip and "." in ip and not ip.startswith("127."):
+                    p = ".".join(ip.split(".")[:3]) + "."
+                    if p not in prefixes:
+                        prefixes.append(p)
+        except Exception:
+            pass
+        return prefixes
+
+    def discover(self) -> str:
+        with self._lock:
+            now = time.time()
+            if self._scanning or (now - self._last_scan_ts < 15.0 and not self.base_url):
+                return self.base_url
+            self._scanning = True
+            self._last_scan_ts = now
+        try:
+            candidates: list[str] = []
+            for p in self._local_prefixes():
+                for pri in (215, 12, 100, 101, 2):
+                    candidates.append(f"{p}{pri}")
+                for h in range(1, 255):
+                    ip = f"{p}{h}"
+                    if ip not in candidates:
+                        candidates.append(ip)
+
+            def probe(ip: str) -> str:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.20)
+                try:
+                    if s.connect_ex((ip, 8080)) != 0:
+                        return ""
+                finally:
+                    s.close()
+                try:
+                    r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.8)
+                    if r.status == 200 and "image" in (r.headers.get("Content-Type") or "").lower():
+                        return f"http://{ip}:8080"
+                except Exception:
+                    pass
+                return ""
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=36) as ex:
+                for found in ex.map(probe, candidates):
+                    if found:
+                        with self._lock:
+                            self.base_url = found
+                            self._fail_count = 0
+                        log.info("Auto-discovered LAN camera for remote proxy: %s", found)
+                        return found
+        finally:
+            with self._lock:
+                self._scanning = False
+        return ""
+
+    def fetch_shot(self) -> Optional[bytes]:
+        now = time.time()
+        if self._cache_bytes and (now - self._cache_ts) < 0.08:
+            return self._cache_bytes
+        if not self.base_url:
+            self.discover()
+        if not self.base_url:
+            return None
+        try:
+            r = urllib.request.urlopen(f"{self.base_url}/shot.jpg", timeout=1.2)
+            data = r.read()
+            if r.status == 200 and data:
+                self._cache_bytes = data
+                self._cache_ts = time.time()
+                self._fail_count = 0
+                return data
+        except Exception:
+            self._fail_count += 1
+            if self._fail_count >= 3:
+                self.base_url = ""
+                threading.Thread(target=self.discover, daemon=True).start()
+        return self._cache_bytes if (now - self._cache_ts) < 1.5 and self._cache_bytes else None
+
+
+class RemoteTunnelManager:
+    """Starts Cloudflare Quick Tunnel (cloudflared) and publishes live URL to discovery topic."""
+
+    _URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+    def __init__(self, target_port: int, discovery_topic: str, agent: RoverAgent) -> None:
+        self.target_port = target_port
+        self.discovery_topic = (discovery_topic or "").strip()
+        self.agent = agent
+        self.proc: Optional[asyncio.subprocess.Process] = None
+        self.bin_path = shutil.which("cloudflared") or (
+            "/usr/local/bin/cloudflared" if os.path.exists("/usr/local/bin/cloudflared") else None
+        )
+
+    def _publish_sync(self, url: str) -> None:
+        if not url or not self.discovery_topic:
+            return
+        try:
+            with open("/tmp/rover_remote_url.txt", "w", encoding="utf-8") as f:
+                f.write(url + "\n")
+        except Exception:
+            pass
+        payload = json.dumps({"url": url, "ts": time.time(), "host": "roverpi"}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{self.discovery_topic}",
+            data=payload,
+            method="POST",
+            headers={
+                "Title": "Inspection Rover Remote URL",
+                "Tags": "robot",
+                "User-Agent": "InspectionRoverPi/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                log.info("Published remote URL (%s) -> HTTP %d", url, resp.status)
+        except Exception as exc:
+            log.debug("Remote URL publish failed (offline?): %s", exc)
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        if not self.bin_path:
+            log.info("cloudflared not installed; remote anywhere tunnel disabled. Run setup_remote_tunnel.sh to enable.")
+            return
+        last_pub = 0.0
+        while not stop_event.is_set():
+            try:
+                log.info("Starting Cloudflare Remote Tunnel -> http://127.0.0.1:%d", self.target_port)
+                self.proc = await asyncio.create_subprocess_exec(
+                    self.bin_path,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--url",
+                    f"http://127.0.0.1:{self.target_port}",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                assert self.proc.stdout is not None
+                while not stop_event.is_set():
+                    try:
+                        line_b = await asyncio.wait_for(self.proc.stdout.readline(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        if self.agent.remote_url and (time.time() - last_pub) > 600.0:
+                            last_pub = time.time()
+                            asyncio.create_task(asyncio.to_thread(self._publish_sync, self.agent.remote_url))
+                        continue
+                    if not line_b:
+                        break
+                    line = line_b.decode("utf-8", errors="ignore").strip()
+                    m = self._URL_RE.search(line)
+                    if m:
+                        url = m.group(0)
+                        if url != self.agent.remote_url or (time.time() - last_pub) > 60.0:
+                            self.agent.remote_url = url
+                            last_pub = time.time()
+                            log.info("REMOTE ACCESS READY FROM ANYWHERE: %s", url)
+                            asyncio.create_task(asyncio.to_thread(self._publish_sync, url))
+            except Exception as exc:
+                log.warning("Remote tunnel error (%s); retrying in 12s...", exc)
+            finally:
+                await self.stop()
+            if not stop_event.is_set():
+                await asyncio.sleep(12.0)
+
+    async def stop(self) -> None:
+        if self.proc and self.proc.returncode is None:
+            try:
+                self.proc.terminate()
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+
+
+_STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+async def build_http_response(
+    agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: str, req_path: str
+) -> Tuple[int, Dict[str, str], bytes]:
+    clean_path = req_path.split("?", 1)[0] or "/"
+    cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+    }
+    if clean_path == "/api/info":
+        body = json.dumps({
+            "ok": True,
+            "remote_url": agent.remote_url,
+            "pin_required": bool(agent.control_pin),
+            "arduino_connected": agent.arduino.connected,
+            "lora_connected": agent.lora.connected,
+            "cam_available": bool(cam_proxy.base_url),
+        }).encode("utf-8")
+        return 200, {**cors, "Content-Type": "application/json; charset=utf-8"}, body
+
+    if clean_path == "/cam/shot.jpg":
+        shot = await asyncio.to_thread(cam_proxy.fetch_shot)
+        if not shot:
+            return 503, {**cors, "Content-Type": "text/plain"}, b"Camera offline"
+        return 200, {**cors, "Content-Type": "image/jpeg"}, shot
+
+    rel = "index.html" if clean_path == "/" else clean_path.lstrip("/")
+    safe_rel = os.path.normpath(rel)
+    if safe_rel.startswith("..") or os.path.isabs(safe_rel):
+        return 403, {**cors, "Content-Type": "text/plain"}, b"Forbidden"
+    fpath = os.path.join(app_dir, safe_rel)
+    if not os.path.isfile(fpath):
+        return 404, {**cors, "Content-Type": "text/plain"}, b"Not found"
+    ext = os.path.splitext(fpath)[1].lower()
+    ctype = _STATIC_MIME.get(ext, "application/octet-stream")
+    with open(fpath, "rb") as f:
+        return 200, {**cors, "Content-Type": ctype}, f.read()
+
+
+def make_ws_http_handler(agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: str):
+    """Adapter supporting both websockets>=13 (connection, request) and websockets<=12 (path, headers)."""
+
+    async def _process_request(arg1: Any, arg2: Any = None) -> Any:
+        is_legacy = isinstance(arg1, str)
+        raw_path = arg1 if is_legacy else getattr(arg2, "path", "/")
+        headers = arg2 if is_legacy else getattr(arg2, "headers", {})
+        if str(headers.get("Upgrade", "")).lower() == "websocket":
+            return None
+        status, resp_headers, body = await build_http_response(agent, cam_proxy, app_dir, raw_path)
+        if is_legacy:
+            return (HTTPStatus(status), list(resp_headers.items()), body)
+        from websockets.datastructures import Headers
+        from websockets.http11 import Response
+        return Response(status, HTTPStatus(status).phrase, Headers(list(resp_headers.items())), body)
+
+    return _process_request
+
+
 class _MobileAppHandler(SimpleHTTPRequestHandler):
+    agent_ref: Optional[RoverAgent] = None
+    cam_proxy_ref: Optional[LanCameraProxy] = None
     extensions_map = {
         **SimpleHTTPRequestHandler.extensions_map,
         ".webmanifest": "application/manifest+json",
         ".svg": "image/svg+xml",
     }
+
+    def do_GET(self) -> None:
+        clean = self.path.split("?", 1)[0]
+        if clean == "/api/info" and self.agent_ref is not None:
+            body = json.dumps({
+                "ok": True,
+                "remote_url": self.agent_ref.remote_url,
+                "pin_required": bool(self.agent_ref.control_pin),
+                "arduino_connected": self.agent_ref.arduino.connected,
+                "lora_connected": self.agent_ref.lora.connected,
+                "cam_available": bool(self.cam_proxy_ref and self.cam_proxy_ref.base_url),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if clean == "/cam/shot.jpg" and self.cam_proxy_ref is not None:
+            shot = self.cam_proxy_ref.fetch_shot()
+            if not shot:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"Camera offline")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(shot)
+            return
+        super().do_GET()
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -676,13 +1072,17 @@ class _MobileAppHandler(SimpleHTTPRequestHandler):
         return
 
 
-def start_mobile_app_server(http_port: int) -> Optional[ThreadingHTTPServer]:
+def start_mobile_app_server(
+    http_port: int, agent: Optional[RoverAgent] = None, cam_proxy: Optional[LanCameraProxy] = None
+) -> Optional[ThreadingHTTPServer]:
     if http_port <= 0:
         return None
     app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile_app")
     if not os.path.isdir(app_dir):
         log.warning("Mobile app folder missing (%s); direct phone UI disabled.", app_dir)
         return None
+    _MobileAppHandler.agent_ref = agent
+    _MobileAppHandler.cam_proxy_ref = cam_proxy
     handler = functools.partial(_MobileAppHandler, directory=app_dir)
     srv = ThreadingHTTPServer(("0.0.0.0", http_port), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -691,7 +1091,9 @@ def start_mobile_app_server(http_port: int) -> Optional[ThreadingHTTPServer]:
 
 
 async def main_async(args: argparse.Namespace) -> None:
-    http_srv = start_mobile_app_server(args.http_port)
+    app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile_app")
+    cam_proxy = LanCameraProxy()
+    threading.Thread(target=cam_proxy.discover, daemon=True).start()
 
     # Wait briefly on cold boot so USB-serial devices finish enumerating
     auto_arduino, auto_lidar, auto_lora = None, None, None
@@ -737,7 +1139,9 @@ async def main_async(args: argparse.Namespace) -> None:
         lidar_port_override=args.lidar_port,
         lora_port_override=args.lora_port,
         simulate=args.simulate,
+        control_pin=args.pin,
     )
+    http_srv = start_mobile_app_server(args.http_port, agent=agent, cam_proxy=cam_proxy)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -747,22 +1151,40 @@ async def main_async(args: argparse.Namespace) -> None:
         except NotImplementedError:
             pass
 
-    log.info("Starting WebSocket server on ws://0.0.0.0:%d", args.port)
+    tunnel_mgr = (
+        RemoteTunnelManager(args.port, args.discovery_topic, agent)
+        if args.remote_tunnel
+        else None
+    )
+
+    log.info(
+        "Starting Unified WebSocket+HTTP server on port %d (PIN lock: %s)",
+        args.port,
+        "ENABLED" if agent.control_pin else "DISABLED",
+    )
     async with websockets.serve(
         agent.ws_handler,
         "0.0.0.0",
         args.port,
+        process_request=make_ws_http_handler(agent, cam_proxy, app_dir),
         max_size=2**22,
         compression=None,
         ping_interval=15,
         ping_timeout=15,
     ):
         telemetry_task = asyncio.create_task(agent.telemetry_loop())
+        tunnel_task = asyncio.create_task(tunnel_mgr.run(stop_event)) if tunnel_mgr else None
         stop_task = asyncio.create_task(stop_event.wait())
+        wait_set = {telemetry_task, stop_task}
         try:
-            await asyncio.wait({telemetry_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            stop_event.set()
             telemetry_task.cancel()
+            if tunnel_task:
+                tunnel_task.cancel()
+            if tunnel_mgr:
+                await tunnel_mgr.stop()
             stop_task.cancel()
             if http_srv:
                 http_srv.shutdown()
@@ -774,8 +1196,21 @@ async def main_async(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Raspberry Pi 3 Rover Edge Agent")
-    parser.add_argument("--port", type=int, default=8765, help="WebSocket server port")
+    parser.add_argument("--port", type=int, default=8765, help="Unified WebSocket + HTTP tunnel port")
     parser.add_argument("--http-port", type=int, default=8088, help="Direct Mobile Joystick App HTTP port (0 to disable)")
+    parser.add_argument("--pin", type=str, default=CONTROL_PIN_DEFAULT, help="4-digit Control PIN (empty string disables)")
+    parser.add_argument(
+        "--remote-tunnel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-start Cloudflare Quick Tunnel when cloudflared is installed",
+    )
+    parser.add_argument(
+        "--discovery-topic",
+        type=str,
+        default=DISCOVERY_TOPIC_DEFAULT,
+        help="Public ntfy discovery topic for auto-finding the live remote tunnel URL",
+    )
     parser.add_argument("--arduino-port", type=str, default=None, help="Arduino Mega serial port")
     parser.add_argument("--lidar-port", type=str, default=None, help="YDLIDAR G2 serial port")
     parser.add_argument("--lora-port", type=str, default=None, help="Heltec ESP32 LoRa OLED USB serial port")
