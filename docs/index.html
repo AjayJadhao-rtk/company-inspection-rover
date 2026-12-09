@@ -77,8 +77,9 @@
     <h2>Mobile Phone Inspection Feed</h2>
     <img id="camImg" class="feed cam-feed" alt="Camera Stream"/>
     <div class="row">
-      <input id="camUrl" type="text" placeholder="http://10.207.239.215:8080/video"/>
+      <input id="camUrl" type="text" placeholder="Auto-discovering http://...:8080/video"/>
       <button onclick="setCamera()">Set Cam</button>
+      <button class="secondary" onclick="discoverCamera()">Auto-Find</button>
     </div>
     <div class="row">
       <input id="piUrl" type="text" placeholder="ws://10.207.239.168:8765"/>
@@ -194,6 +195,10 @@ async function rotateLidar() {
   lidarDeg = res.lidar_offset_deg;
 }
 async function setCamera() { await post('/api/camera', {camera_url: document.getElementById('camUrl').value}); }
+async function discoverCamera() {
+  const res = await post('/api/camera/discover', {});
+  if (res.camera_url) document.getElementById('camUrl').value = res.camera_url;
+}
 async function setPi() { await post('/api/pi', {pi_url: document.getElementById('piUrl').value}); }
 async function resetMission() { await post('/api/reset', {}); }
 async function loraEstop() { await post('/api/lora_estop', {}); }
@@ -303,6 +308,13 @@ setInterval(async () => {
 
     lidarDeg = Math.round(s.lidar_offset_deg ?? 180);
     document.getElementById('lidarRotBtn').textContent = `LiDAR Front: ${lidarDeg}\u00B0 (Rotate +90\u00B0)`;
+
+    if (s.camera_url && document.activeElement.id !== 'camUrl') {
+      document.getElementById('camUrl').value = s.camera_url;
+    }
+    if (s.pi_url && document.activeElement.id !== 'piUrl') {
+      document.getElementById('piUrl').value = s.pi_url;
+    }
 
     if (s.last_report) {
       document.getElementById('reportLink').innerHTML =

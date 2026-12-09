@@ -71,11 +71,11 @@
     pointer-events: none;
   }
   .actions {
-    display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 8px;
+    display: grid; grid-template-columns: 1fr 1.1fr 1fr 1fr; gap: 6px;
   }
   .btn {
     height: 44px; border-radius: 12px; border: 1px solid var(--border);
-    background: var(--card); color: var(--text); font-weight: 700; font-size: 13px; cursor: pointer;
+    background: var(--card); color: var(--text); font-weight: 700; font-size: 12px; cursor: pointer;
   }
   .btn.active-green { background: rgba(16,185,129,0.2); border-color: var(--green); color: #34d399; }
   .btn.active-blue { background: rgba(56,189,248,0.2); border-color: var(--accent); color: var(--accent); }
@@ -146,7 +146,6 @@
     <div class="view-tabs">
       <button id="tabRadar" class="tab active" onclick="setView('radar')">LiDAR</button>
       <button id="tabCam" class="tab" onclick="setView('cam')">Camera</button>
-      <button id="recBtn" class="tab" onclick="toggleMobileRecord()">&#9679; Rec</button>
     </div>
     <canvas id="radar"></canvas>
     <img id="camView" crossorigin="anonymous" alt="Camera"/>
@@ -160,6 +159,7 @@
     <button id="autoBtn" class="btn" onclick="toggleAuto()">Auto: OFF</button>
     <button class="btn stop" onclick="emergencyStop()">STOP</button>
     <button id="safeBtn" class="btn active-green" onclick="toggleSafety()">Safe: ON</button>
+    <button id="recBtn" class="btn" onclick="toggleMobileRecord()">&#9679; Rec</button>
   </div>
 
   <div class="joy-wrap">
@@ -182,6 +182,14 @@
       <label>Camera Stream URL (optional)</label>
       <input id="camInput" type="text" placeholder="http://10.207.239.215:8080/video"/>
     </div>
+    <div>
+      <label>Detailed SLAM Web Server (port 8000)</label>
+      <input id="webInput" type="text" placeholder="http://10.24.245.131:8000"/>
+    </div>
+    <div class="modal-row">
+      <button class="btn active-green" onclick="openWebServer()">Go to Web Server (2D Map)</button>
+      <button class="btn" onclick="rescanWebServer()">Find Server</button>
+    </div>
     <div class="modal-row">
       <button class="btn" onclick="rotateLidar()">Rotate LiDAR +90&deg;</button>
       <button class="btn active-blue" onclick="saveSettings()">Save</button>
@@ -194,6 +202,7 @@ const isBundledApk = location.protocol === 'file:';
 const defaultHost = (isBundledApk || !location.hostname) ? 'roverpi.local' : location.hostname;
 let piHost = localStorage.getItem('rover_pi_host') || defaultHost;
 let camUrl = localStorage.getItem('rover_cam_url') || '';
+let webUrl = localStorage.getItem('rover_web_url') || '';
 let ws = null;
 let reconnectTimer = null;
 let currentWsUrl = '';
@@ -230,6 +239,18 @@ window.onCamDiscovered = (url) => {
     if (viewMode === 'cam') {
       document.getElementById('camView').src = camUrl + '?t=' + Date.now();
     }
+  }
+};
+
+window.onWebServerDiscovered = (url) => {
+  if (!url) return;
+  if (!webUrl) {
+    webUrl = url;
+    localStorage.setItem('rover_web_url', url);
+  }
+  const el = document.getElementById('webInput');
+  if (el && document.getElementById('settingsModal').classList.contains('open') && !el.value.trim()) {
+    el.value = webUrl;
   }
 };
 
@@ -520,12 +541,27 @@ document.addEventListener('keyup', (e) => {
 });
 
 let mobRec = null, mobRecTimer = null, mobRecSecs = 0, mobRecLoop = null, mobChunks = [];
+function resetRecButton(label) {
+  const btn = document.getElementById('recBtn');
+  if (!btn) return;
+  btn.className = 'btn';
+  btn.textContent = label || '\u25CF Rec';
+  if (label && label !== '\u25CF Rec') {
+    setTimeout(() => { if (!mobRec) btn.textContent = '\u25CF Rec'; }, 2200);
+  }
+}
+
 function saveBlobRecording(blob, fname) {
   if (window.AndroidBridge && window.AndroidBridge.saveRecording) {
     const reader = new FileReader();
     reader.onloadend = () => {
       const b64 = String(reader.result || '').split(',')[1] || '';
-      if (b64) window.AndroidBridge.saveRecording(b64, fname);
+      if (b64) {
+        window.AndroidBridge.saveRecording(b64, fname);
+        resetRecButton('Saved!');
+      } else {
+        resetRecButton('\u25CF Rec');
+      }
     };
     reader.readAsDataURL(blob);
     return;
@@ -537,6 +573,21 @@ function saveBlobRecording(blob, fname) {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 1000);
+  resetRecButton('Saved!');
+}
+
+async function drawCamFrame(ctx, cvs, shotBase) {
+  try {
+    const resp = await fetch(shotBase + '?t=' + Date.now(), { mode: 'cors' });
+    const bmp = await createImageBitmap(await resp.blob());
+    ctx.drawImage(bmp, 0, 0, cvs.width, cvs.height);
+    bmp.close();
+  } catch (_) {
+    try {
+      const imgEl = document.getElementById('camView');
+      if (imgEl && imgEl.naturalWidth > 0) ctx.drawImage(imgEl, 0, 0, cvs.width, cvs.height);
+    } catch (_) {}
+  }
 }
 
 function toggleMobileRecord() {
@@ -544,10 +595,11 @@ function toggleMobileRecord() {
   if (mobRec) {
     clearInterval(mobRecTimer); mobRecTimer = null;
     clearInterval(mobRecLoop); mobRecLoop = null;
-    try { mobRec.stop(); } catch (_) {}
+    const activeRec = mobRec;
     mobRec = null;
-    btn.className = 'tab';
-    btn.textContent = '\u25CF Rec';
+    btn.className = 'btn';
+    btn.textContent = 'Saving...';
+    try { activeRec.stop(); } catch (_) { resetRecButton('\u25CF Rec'); }
     return;
   }
   if (viewMode !== 'cam') setView('cam');
@@ -556,48 +608,59 @@ function toggleMobileRecord() {
   const cvs = document.createElement('canvas');
   cvs.width = 640; cvs.height = 360;
   const ctx = cvs.getContext('2d');
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(0, 0, cvs.width, cvs.height);
   const stream = cvs.captureStream ? cvs.captureStream(10) : null;
   if (!stream || typeof MediaRecorder === 'undefined') {
     alert('Video recording is not supported on this WebView/browser.');
     return;
   }
-  const mime = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4'
-    : (MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm');
-  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  const prefs = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm', 'video/mp4'];
+  let mime = (typeof MediaRecorder.isTypeSupported === 'function')
+    ? (prefs.find((t) => MediaRecorder.isTypeSupported(t)) || '')
+    : '';
+  try {
+    mobRec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  } catch (_) {
+    try {
+      mime = '';
+      mobRec = new MediaRecorder(stream);
+    } catch (err) {
+      alert('Cannot start recording: ' + (err && err.message ? err.message : 'unsupported'));
+      return;
+    }
+  }
+  const recMime = (mobRec && mobRec.mimeType) || mime || 'video/webm';
+  const ext = recMime.includes('mp4') ? 'mp4' : 'webm';
   mobChunks = [];
-  mobRec = new MediaRecorder(stream, { mimeType: mime });
   mobRec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) mobChunks.push(ev.data); };
   mobRec.onstop = () => {
-    const blob = new Blob(mobChunks, { type: mime });
+    if (!mobChunks.length) {
+      resetRecButton('\u25CF Rec');
+      alert('Recording empty - ensure Camera IP is reachable.');
+      return;
+    }
+    const blob = new Blob(mobChunks, { type: recMime });
     const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     saveBlobRecording(blob, `rover_rec_${ts}.${ext}`);
   };
   mobRec.start(500);
   mobRecSecs = 0;
-  btn.className = 'tab rec-on';
-  btn.textContent = '\u25A0 Stop (0s)';
+  btn.className = 'btn stop';
+  btn.textContent = '\u25A0 0s';
   mobRecTimer = setInterval(() => {
     mobRecSecs++;
-    btn.textContent = `\u25A0 Stop (${mobRecSecs}s)`;
+    btn.textContent = `\u25A0 ${mobRecSecs}s`;
   }, 1000);
   let busy = false;
-  mobRecLoop = setInterval(async () => {
+  const captureTick = async () => {
     if (busy) return;
     busy = true;
-    try {
-      const resp = await fetch(shotBase + '?t=' + Date.now(), { mode: 'cors' });
-      const bmp = await createImageBitmap(await resp.blob());
-      ctx.drawImage(bmp, 0, 0, cvs.width, cvs.height);
-      bmp.close();
-    } catch (_) {
-      try {
-        const imgEl = document.getElementById('camView');
-        if (imgEl && imgEl.naturalWidth > 0) ctx.drawImage(imgEl, 0, 0, cvs.width, cvs.height);
-      } catch (_) {}
-    } finally {
-      busy = false;
-    }
-  }, 100);
+    await drawCamFrame(ctx, cvs, shotBase);
+    busy = false;
+  };
+  captureTick();
+  mobRecLoop = setInterval(captureTick, 100);
 }
 
 function emergencyStop() {
@@ -622,17 +685,50 @@ function rotateLidar() {
   sendWs({ type: 'lidar_config', angle_offset_deg: lidarOffset });
 }
 
+function normalizeHttpUrl(val) {
+  let s = (val || '').trim();
+  if (!s) return '';
+  if (!s.startsWith('http://') && !s.startsWith('https://')) s = 'http://' + s;
+  if (!/:\d+(\/|$)/.test(s.replace(/^https?:\/\//, ''))) s = s.replace(/\/+$/, '') + ':8000';
+  return s;
+}
+function rescanWebServer() {
+  if (window.AndroidBridge && window.AndroidBridge.rescanWeb) {
+    window.AndroidBridge.rescanWeb();
+  }
+}
+function openWebServer() {
+  const inp = document.getElementById('webInput');
+  const target = normalizeHttpUrl((inp ? inp.value : '') || webUrl);
+  if (!target) {
+    rescanWebServer();
+    alert('Searching LAN for Web Server... or enter http://<laptop-ip>:8000');
+    return;
+  }
+  webUrl = target;
+  localStorage.setItem('rover_web_url', webUrl);
+  if (inp) inp.value = webUrl;
+  if (window.AndroidBridge && window.AndroidBridge.openWebUrl) {
+    window.AndroidBridge.openWebUrl(webUrl);
+  } else {
+    window.open(webUrl, '_blank');
+  }
+}
 function openSettings() {
   document.getElementById('piInput').value = piHost;
   document.getElementById('camInput').value = camUrl;
+  document.getElementById('webInput').value = webUrl;
   document.getElementById('settingsModal').classList.add('open');
+  if (!webUrl) rescanWebServer();
 }
 function closeSettings() { document.getElementById('settingsModal').classList.remove('open'); }
 function saveSettings() {
   piHost = document.getElementById('piInput').value.trim() || defaultHost;
   camUrl = document.getElementById('camInput').value.trim();
+  webUrl = normalizeHttpUrl(document.getElementById('webInput').value);
   localStorage.setItem('rover_pi_host', piHost);
   localStorage.setItem('rover_cam_url', camUrl);
+  localStorage.setItem('rover_web_url', webUrl);
   closeSettings();
   connectWs();
   if (viewMode === 'cam' && camUrl) document.getElementById('camView').src = camUrl;

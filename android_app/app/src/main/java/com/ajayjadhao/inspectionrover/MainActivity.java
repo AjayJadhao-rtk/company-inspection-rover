@@ -3,6 +3,7 @@ package com.ajayjadhao.inspectionrover;
 import android.app.Activity;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
@@ -21,12 +22,16 @@ import android.webkit.WebViewClient;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.concurrent.ExecutorService;
@@ -74,12 +79,33 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void rescanPi() {
             scanLanForPort8765();
-        scanLanForCamera8080();
+            scanLanForCamera8080();
+            scanLanForWeb8000();
         }
 
         @JavascriptInterface
         public void rescanCam() {
             scanLanForCamera8080();
+        }
+
+        @JavascriptInterface
+        public void rescanWeb() {
+            scanLanForWeb8000();
+        }
+
+        @JavascriptInterface
+        public void openWebUrl(final String url) {
+            if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "Invalid web server URL", Toast.LENGTH_SHORT).show());
+                return;
+            }
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Cannot open URL: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
         }
 
         @JavascriptInterface
@@ -129,57 +155,52 @@ public class MainActivity extends Activity {
         ));
     }
 
-    private void scanLanForCamera8080() {
-        new Thread(() -> {
-            ExecutorService pool = Executors.newFixedThreadPool(36);
-            final AtomicBoolean found = new AtomicBoolean(false);
-            try {
-                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-                for (NetworkInterface nif : Collections.list(ifaces)) {
-                    if (!nif.isUp() || nif.isLoopback()) continue;
-                    String name = nif.getName().toLowerCase();
-                    if (!(name.contains("wlan") || name.contains("ap") || name.contains("eth") || name.contains("rndis"))) {
-                        continue;
-                    }
-                    for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
-                        if (!(addr instanceof Inet4Address)) continue;
-                        String ip = addr.getHostAddress();
-                        if (ip == null || ip.startsWith("127.")) continue;
-                        int lastDot = ip.lastIndexOf('.');
-                        if (lastDot <= 0) continue;
-                        final String prefix = ip.substring(0, lastDot + 1);
-                        int[] priority = new int[]{215, 12, 100, 101, 2};
-                        for (int p : priority) {
-                            submitCamProbe(pool, prefix + p, found);
-                        }
-                        for (int host = 1; host <= 254; host++) {
-                            final int h = host;
-                            submitCamProbe(pool, prefix + h, found);
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            } finally {
-                pool.shutdown();
-            }
-        }).start();
+    private void notifyWebServerUrl(final String url) {
+        if (url == null || url.isEmpty() || webView == null) return;
+        runOnUiThread(() -> webView.evaluateJavascript(
+            "window.onWebServerDiscovered && window.onWebServerDiscovered('" + url + "')", null
+        ));
     }
 
-    private void submitCamProbe(ExecutorService pool, final String targetIp, final AtomicBoolean found) {
-        pool.submit(() -> {
-            if (found.get()) return;
-            try (Socket sock = new Socket()) {
-                sock.connect(new InetSocketAddress(targetIp, 8080), 220);
-                if (found.compareAndSet(false, true)) {
-                    notifyCamUrl("http://" + targetIp + ":8080/video");
-                }
-            } catch (Exception ignored) {
-            }
-        });
+    private interface HostProbe {
+        boolean test(String ip);
     }
 
-    private void scanLanForPort8765() {
-        if (!scanning.compareAndSet(false, true)) return;
+    private interface IpCallback {
+        void onMatch(String ip);
+    }
+
+    private boolean isTcpOpen(String ip, int port, int timeoutMs) {
+        try (Socket sock = new Socket()) {
+            sock.connect(new InetSocketAddress(ip, port), timeoutMs);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String httpGetSnippet(String urlStr, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() != 200) return null;
+            try (InputStream is = conn.getInputStream()) {
+                byte[] buf = new byte[512];
+                int n = is.read(buf);
+                return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void scanLanSubnets(int[] priorityHosts, HostProbe probe, IpCallback onFound, AtomicBoolean guard) {
+        if (guard != null && !guard.compareAndSet(false, true)) return;
         new Thread(() -> {
             ExecutorService pool = Executors.newFixedThreadPool(36);
             final AtomicBoolean found = new AtomicBoolean(false);
@@ -199,16 +220,12 @@ public class MainActivity extends Activity {
                         if (lastDot <= 0) continue;
                         final String prefix = ip.substring(0, lastDot + 1);
                         final int selfLast = Integer.parseInt(ip.substring(lastDot + 1));
-
-                        // Probe common Pi IPs (.168 first) plus full /24 sweep in parallel
-                        int[] priority = new int[]{168, 100, 101, 2, 10};
-                        for (int p : priority) {
-                            submitProbe(pool, prefix + p, found);
+                        for (int p : priorityHosts) {
+                            if (p != selfLast) submitSubnetProbe(pool, prefix + p, probe, onFound, found);
                         }
                         for (int host = 1; host <= 254; host++) {
                             if (host == selfLast) continue;
-                            final int h = host;
-                            submitProbe(pool, prefix + h, found);
+                            submitSubnetProbe(pool, prefix + host, probe, onFound, found);
                         }
                     }
                 }
@@ -219,22 +236,49 @@ public class MainActivity extends Activity {
                     pool.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
-                scanning.set(false);
+                if (guard != null) guard.set(false);
             }
         }).start();
     }
 
-    private void submitProbe(ExecutorService pool, final String targetIp, final AtomicBoolean found) {
+    private void submitSubnetProbe(ExecutorService pool, String targetIp, HostProbe probe, IpCallback onFound, AtomicBoolean found) {
         pool.submit(() -> {
             if (found.get()) return;
-            try (Socket sock = new Socket()) {
-                sock.connect(new InetSocketAddress(targetIp, 8765), 220);
-                if (found.compareAndSet(false, true)) {
-                    notifyPiIp(targetIp);
-                }
-            } catch (Exception ignored) {
+            if (probe.test(targetIp) && found.compareAndSet(false, true)) {
+                onFound.onMatch(targetIp);
             }
         });
+    }
+
+    private void scanLanForCamera8080() {
+        scanLanSubnets(
+            new int[]{215, 12, 100, 101, 2},
+            ip -> isTcpOpen(ip, 8080, 220),
+            ip -> notifyCamUrl("http://" + ip + ":8080/video"),
+            null
+        );
+    }
+
+    private void scanLanForWeb8000() {
+        scanLanSubnets(
+            new int[]{131, 100, 101, 2, 10},
+            ip -> {
+                if (!isTcpOpen(ip, 8000, 220)) return false;
+                String body = httpGetSnippet("http://" + ip + ":8000/api/status", 350);
+                return body != null && (body.contains("safety_stop") || body.contains("slam_map"));
+            },
+            ip -> notifyWebServerUrl("http://" + ip + ":8000"),
+            null
+        );
+    }
+
+    private void scanLanForPort8765() {
+        scanLanSubnets(
+            new int[]{168, 100, 101, 2, 10},
+            ip -> isTcpOpen(ip, 8765, 220),
+            this::notifyPiIp,
+            scanning
+        );
     }
 
     private void startPiDiscovery() {
@@ -253,6 +297,7 @@ public class MainActivity extends Activity {
 
         scanLanForPort8765();
         scanLanForCamera8080();
+        scanLanForWeb8000();
 
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ import os
 import socket
 import sys
 import time
+import urllib.request
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
@@ -42,6 +44,61 @@ REPORTS_DIR = os.path.join(BASE_DIR, "reports")
 RECORDINGS_DIR = os.path.join(REPORTS_DIR, "recordings")
 SNAPSHOTS_DIR = os.path.join(REPORTS_DIR, "snapshots")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+
+def discover_ip_webcam() -> Optional[str]:
+    """Scan active local IPv4 /24 subnets for Android IP Webcam on port 8080 (/shot.jpg)."""
+    prefixes = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        local_ip = sock.getsockname()[0]
+        sock.close()
+        if local_ip and "." in local_ip and not local_ip.startswith("127."):
+            prefixes.append(".".join(local_ip.split(".")[:3]) + ".")
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and "." in ip and not ip.startswith("127."):
+                p = ".".join(ip.split(".")[:3]) + "."
+                if p not in prefixes:
+                    prefixes.append(p)
+    except Exception:
+        pass
+
+    candidates = []
+    for p in prefixes:
+        for priority in (215, 12, 100, 101):
+            candidates.append(f"{p}{priority}")
+        for host in range(1, 255):
+            ip = f"{p}{host}"
+            if ip not in candidates:
+                candidates.append(ip)
+
+    def probe(ip: str) -> Optional[str]:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.22)
+        try:
+            if s.connect_ex((ip, 8080)) != 0:
+                return None
+        finally:
+            s.close()
+        try:
+            r = urllib.request.urlopen(f"http://{ip}:8080/shot.jpg", timeout=0.9)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if r.status == 200 and "image" in ctype:
+                return f"http://{ip}:8080/video"
+        except Exception:
+            pass
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as ex:
+        for res in ex.map(probe, candidates):
+            if res:
+                return res
+    return None
 
 
 class DriveReq(BaseModel):
@@ -144,6 +201,26 @@ class RoverStationState:
 
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._sim_pose = [0.0, 0.0, 0.0]
+        self._last_cam_discover_ts = 0.0
+        self._cam_discovering = False
+
+    async def _maybe_discover_camera(self) -> None:
+        if self.simulate or self._cam_discovering:
+            return
+        if self.inspector._cap is not None and self.inspector._cap.isOpened():
+            return
+        now = time.time()
+        if now - self._last_cam_discover_ts < 12.0:
+            return
+        self._last_cam_discover_ts = now
+        self._cam_discovering = True
+        try:
+            found = await asyncio.to_thread(discover_ip_webcam)
+            if found and found != self.inspector.camera_source:
+                log.info("Auto-discovered Phone Camera: %s", found)
+                self.inspector.set_camera_source(found)
+        finally:
+            self._cam_discovering = False
 
     def _get_pose_and_dist(self) -> Tuple[float, float, Optional[float]]:
         p = self.slam.get_pose()
@@ -473,6 +550,8 @@ class RoverStationState:
                 continue
 
             self.lora_gw.poll()
+            if not self.simulate and (self.inspector._cap is None or not self.inspector._cap.isOpened()):
+                asyncio.create_task(self._maybe_discover_camera())
             if not self.pi_url:
                 self.pi_connected = False
                 if (time.time() - self.lora_gw.last_rx_ts) < 5.0:
@@ -818,6 +897,16 @@ def api_camera(req: CameraReq) -> Dict[str, object]:
         raw = f"http://{raw}:8080/video" if ":" not in raw else f"http://{raw}/video"
     state.inspector.set_camera_source(raw)
     return {"ok": True, "camera_url": state.inspector.camera_source}
+
+
+@app.post("/api/camera/discover")
+async def api_camera_discover() -> Dict[str, object]:
+    assert state is not None
+    found = await asyncio.to_thread(discover_ip_webcam)
+    if found:
+        state.inspector.set_camera_source(found)
+        return {"ok": True, "found": True, "camera_url": found}
+    return {"ok": False, "found": False, "camera_url": state.inspector.camera_source}
 
 
 @app.post("/api/reset")
