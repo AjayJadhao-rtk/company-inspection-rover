@@ -869,26 +869,37 @@ class RemoteTunnelManager:
         self.discovery_topic = (discovery_topic or "").strip()
         self.agent = agent
         self.proc: Optional[asyncio.subprocess.Process] = None
+        self._published_url = ""
+        self._last_pub_ts = 0.0
         self.bin_path = shutil.which("cloudflared") or (
             "/usr/local/bin/cloudflared" if os.path.exists("/usr/local/bin/cloudflared") else None
         )
 
-    def _publish_sync(self, url: str) -> None:
+    def _publish_sync(self, url: str) -> bool:
         if not url or not self.discovery_topic:
-            return
+            return False
         try:
             with open("/tmp/rover_remote_url.txt", "w", encoding="utf-8") as f:
                 f.write(url + "\n")
         except Exception:
             pass
-        # Wait briefly until edge DNS propagates so phones don't cache NXDOMAIN
-        for _ in range(7):
+        # Check Cloudflare DoH before publishing so clients do not cache premature NXDOMAIN
+        host = url.replace("https://", "").replace("http://", "").split("/")[0]
+        time.sleep(4.0)
+        for _ in range(5):
             try:
-                with urllib.request.urlopen(f"{url}/api/info", timeout=3) as chk:
-                    if chk.status == 200:
+                doh = urllib.request.Request(
+                    f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+                    headers={"Accept": "application/dns-json", "User-Agent": "InspectionRoverPi/1.0"},
+                )
+                with urllib.request.urlopen(doh, timeout=4) as r:
+                    info = json.loads(r.read().decode("utf-8", "ignore"))
+                    if info.get("Answer"):
                         break
             except Exception:
-                time.sleep(2.0)
+                pass
+            time.sleep(2.0)
+
         payload = json.dumps({"url": url, "ts": time.time(), "host": "roverpi"}).encode("utf-8")
         req = urllib.request.Request(
             f"https://ntfy.sh/{self.discovery_topic}",
@@ -901,16 +912,20 @@ class RemoteTunnelManager:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                log.info("Published remote URL (%s) -> HTTP %d", url, resp.status)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if 200 <= resp.status < 300:
+                    self._published_url = url
+                    self._last_pub_ts = time.time()
+                    log.info("Published remote URL (%s) -> HTTP %d", url, resp.status)
+                    return True
         except Exception as exc:
-            log.debug("Remote URL publish failed (offline?): %s", exc)
+            log.warning("Remote URL publish retry pending (%s): %s", url, exc)
+        return False
 
     async def run(self, stop_event: asyncio.Event) -> None:
         if not self.bin_path:
             log.info("cloudflared not installed; remote anywhere tunnel disabled. Run setup_remote_tunnel.sh to enable.")
             return
-        last_pub = 0.0
         while not stop_event.is_set():
             try:
                 log.info("Starting Cloudflare Remote Tunnel -> http://127.0.0.1:%d", self.target_port)
@@ -924,13 +939,17 @@ class RemoteTunnelManager:
                     stderr=asyncio.subprocess.STDOUT,
                 )
                 assert self.proc.stdout is not None
+                pub_task: Optional[asyncio.Task[Any]] = None
                 while not stop_event.is_set():
                     try:
-                        line_b = await asyncio.wait_for(self.proc.stdout.readline(), timeout=15.0)
+                        line_b = await asyncio.wait_for(self.proc.stdout.readline(), timeout=10.0)
                     except asyncio.TimeoutError:
-                        if self.agent.remote_url and (time.time() - last_pub) > 600.0:
-                            last_pub = time.time()
-                            asyncio.create_task(asyncio.to_thread(self._publish_sync, self.agent.remote_url))
+                        u = self.agent.remote_url
+                        need_pub = bool(u) and (
+                            self._published_url != u or (time.time() - self._last_pub_ts) > 600.0
+                        )
+                        if need_pub and (pub_task is None or pub_task.done()):
+                            pub_task = asyncio.create_task(asyncio.to_thread(self._publish_sync, u))
                         continue
                     if not line_b:
                         break
@@ -938,11 +957,11 @@ class RemoteTunnelManager:
                     m = self._URL_RE.search(line)
                     if m:
                         url = m.group(0)
-                        if url != self.agent.remote_url or (time.time() - last_pub) > 60.0:
+                        if url != self.agent.remote_url:
                             self.agent.remote_url = url
-                            last_pub = time.time()
+                            self._published_url = ""
                             log.info("REMOTE ACCESS READY FROM ANYWHERE: %s", url)
-                            asyncio.create_task(asyncio.to_thread(self._publish_sync, url))
+                            pub_task = asyncio.create_task(asyncio.to_thread(self._publish_sync, url))
             except Exception as exc:
                 log.warning("Remote tunnel error (%s); retrying in 12s...", exc)
             finally:
