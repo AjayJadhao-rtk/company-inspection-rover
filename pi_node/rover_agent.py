@@ -159,9 +159,9 @@ class ArduinoBridge:
             time.sleep(2.0)  # Arduino Mega resets on serial open
             self._ser.reset_input_buffer()
             self._rx_buf = ""
-            self._ser.write(b"P\n")
+            self._ser.write(b"\nP\n")
             reply = ""
-            deadline = time.time() + 0.6
+            deadline = time.time() + 1.0
             while time.time() < deadline:
                 line = self._ser.readline().decode(errors="ignore").strip()
                 if not line:
@@ -240,14 +240,20 @@ class ArduinoBridge:
             return
         self._stop_confirm_ticks = 0
         now = time.time()
-        if (left, right) == self.last_cmd and (now - self._last_serial_tx_ts) < 0.28:
+        if (left, right) == self.last_cmd and (now - self._last_serial_tx_ts) < 0.12:
             return
+        prev_l, prev_r = self.last_cmd
+        reversing = (prev_l * left < 0) or (prev_r * right < 0)
         self.last_cmd = (left, right)
         self._last_serial_tx_ts = now
         if self.simulate or not self._ser:
             return
         try:
-            cmd = f"M,{left},{right}\n".encode("ascii")
+            if reversing:
+                # Brief zero-cross pause avoids H-bridge shoot-through brownouts & serial glitches
+                self._ser.write(b"\nS\n")
+                time.sleep(0.02)
+            cmd = f"\nM,{left},{right}\n".encode("ascii")
             self._ser.write(cmd)
         except Exception as exc:
             log.error("Serial write error: %s", exc)
@@ -263,7 +269,7 @@ class ArduinoBridge:
         if self.simulate or not self._ser:
             return
         try:
-            self._ser.write(b"S\n")
+            self._ser.write(b"\nS\n")
         except Exception as exc:
             log.debug("Serial stop write error: %s", exc)
 

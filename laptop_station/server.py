@@ -593,7 +593,6 @@ class RoverStationState:
                     if self.control_pin:
                         await ws.send(json.dumps({"type": "auth", "pin": self.control_pin}))
                     await ws.send(json.dumps({"type": "lidar_config", "angle_offset_deg": self.lidar_offset_deg}))
-                    await ws.send(json.dumps({"type": "safety", "enabled": self.safety_enabled}))
                     self._last_synced_cam = ""
                     async for raw in ws:
                         msg = json.loads(raw)

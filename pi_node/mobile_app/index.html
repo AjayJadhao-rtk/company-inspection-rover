@@ -741,6 +741,14 @@ function joyToPwm(nx, ny) {
 }
 
 function sendJoy(force) {
+  if (!force && activePtr === null && !activeKey) {
+    if (driveLoop) { clearInterval(driveLoop); driveLoop = null; }
+    if (lastSentCmd[0] !== 0 || lastSentCmd[1] !== 0) {
+      lastSentCmd = [0, 0];
+      sendWs({ type: 'stop' });
+    }
+    return;
+  }
   const [l, r] = joyToPwm(joyVector.x, joyVector.y);
   // Returning to center deadzone MUST send STOP immediately with zero throttle
   if (l === 0 && r === 0) {
@@ -787,12 +795,17 @@ function resetStick() {
 joyBase.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   if (!requireUnlocked()) return;
+  if (activePtr !== null && activePtr !== e.pointerId) {
+    activePtr = null;
+    clearInterval(driveLoop);
+    driveLoop = null;
+  }
   activePtr = e.pointerId;
-  joyBase.setPointerCapture(e.pointerId);
+  try { joyBase.setPointerCapture(e.pointerId); } catch (_) {}
   if (autoOn) toggleAuto(false);
   updateStick(e.clientX, e.clientY);
   sendJoy(true);
-  if (!driveLoop) driveLoop = setInterval(() => sendJoy(false), 150);
+  if (!driveLoop) driveLoop = setInterval(() => sendJoy(false), 140);
 });
 
 joyBase.addEventListener('pointermove', (e) => {
@@ -800,6 +813,14 @@ joyBase.addEventListener('pointermove', (e) => {
   updateStick(e.clientX, e.clientY);
   sendJoy(false);
 });
+
+joyBase.addEventListener('touchmove', (e) => {
+  if (activePtr === null || !e.touches || !e.touches.length) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  updateStick(t.clientX, t.clientY);
+  sendJoy(false);
+}, { passive: false });
 
 joyBase.addEventListener('pointerup', (e) => { if (activePtr === e.pointerId) resetStick(); });
 joyBase.addEventListener('pointercancel', (e) => { if (activePtr === e.pointerId) resetStick(); });
