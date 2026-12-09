@@ -126,6 +126,7 @@ class ArduinoBridge:
         self.simulate = simulate
         self._ser: Optional[serial.Serial] = None
         self.last_cmd: Tuple[int, int] = (0, 0)
+        self._last_serial_tx_ts = 0.0
         self.connected = False
         self.ultra_cm: Optional[float] = None
         self.imu_yaw_deg: Optional[float] = None
@@ -219,7 +220,15 @@ class ArduinoBridge:
     def send_motors(self, left: int, right: int) -> None:
         left = max(-255, min(255, int(left)))
         right = max(-255, min(255, int(right)))
+        if left == 0 and right == 0:
+            if self.last_cmd != (0, 0):
+                self.stop()
+            return
+        now = time.time()
+        if (left, right) == self.last_cmd and (now - self._last_serial_tx_ts) < 0.28:
+            return
         self.last_cmd = (left, right)
+        self._last_serial_tx_ts = now
         if self.simulate or not self._ser:
             return
         try:
@@ -237,10 +246,12 @@ class ArduinoBridge:
 
     def stop(self) -> None:
         self.last_cmd = (0, 0)
+        self._last_serial_tx_ts = time.time()
         if self.simulate or not self._ser:
             return
         try:
             self._ser.write(b"S\n")
+            self._ser.flush()
         except Exception:
             pass
 
@@ -436,8 +447,8 @@ class RoverAgent:
         if self.auto_explore:
             self.target_left, self.target_right = self._compute_onboard_auto(scan)
             self.last_drive_msg_ts = now
-        # Deadman timeout: if laptop/phone stops sending commands for >1.5s, stop motors
-        elif now - self.last_drive_msg_ts > 1.5 and (self.target_left != 0 or self.target_right != 0):
+        # Deadman timeout: if laptop/phone stops sending commands for >0.45s, stop motors quickly
+        elif now - self.last_drive_msg_ts > 0.45 and (self.target_left != 0 or self.target_right != 0):
             self.target_left = 0
             self.target_right = 0
 

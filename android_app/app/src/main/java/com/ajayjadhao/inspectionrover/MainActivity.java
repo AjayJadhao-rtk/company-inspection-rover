@@ -65,6 +65,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void rescanPi() {
             scanLanForPort8765();
+        scanLanForCamera8080();
+        }
+
+        @JavascriptInterface
+        public void rescanCam() {
+            scanLanForCamera8080();
         }
     }
 
@@ -73,6 +79,62 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> webView.evaluateJavascript(
             "window.onPiDiscovered && window.onPiDiscovered('" + ip + "')", null
         ));
+    }
+
+    private void notifyCamUrl(final String url) {
+        if (url == null || url.isEmpty() || webView == null) return;
+        runOnUiThread(() -> webView.evaluateJavascript(
+            "window.onCamDiscovered && window.onCamDiscovered('" + url + "')", null
+        ));
+    }
+
+    private void scanLanForCamera8080() {
+        new Thread(() -> {
+            ExecutorService pool = Executors.newFixedThreadPool(36);
+            final AtomicBoolean found = new AtomicBoolean(false);
+            try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                for (NetworkInterface nif : Collections.list(ifaces)) {
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    String name = nif.getName().toLowerCase();
+                    if (!(name.contains("wlan") || name.contains("ap") || name.contains("eth") || name.contains("rndis"))) {
+                        continue;
+                    }
+                    for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                        if (!(addr instanceof Inet4Address)) continue;
+                        String ip = addr.getHostAddress();
+                        if (ip == null || ip.startsWith("127.")) continue;
+                        int lastDot = ip.lastIndexOf('.');
+                        if (lastDot <= 0) continue;
+                        final String prefix = ip.substring(0, lastDot + 1);
+                        int[] priority = new int[]{215, 12, 100, 101, 2};
+                        for (int p : priority) {
+                            submitCamProbe(pool, prefix + p, found);
+                        }
+                        for (int host = 1; host <= 254; host++) {
+                            final int h = host;
+                            submitCamProbe(pool, prefix + h, found);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                pool.shutdown();
+            }
+        }).start();
+    }
+
+    private void submitCamProbe(ExecutorService pool, final String targetIp, final AtomicBoolean found) {
+        pool.submit(() -> {
+            if (found.get()) return;
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress(targetIp, 8080), 220);
+                if (found.compareAndSet(false, true)) {
+                    notifyCamUrl("http://" + targetIp + ":8080/video");
+                }
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     private void scanLanForPort8765() {
@@ -149,6 +211,7 @@ public class MainActivity extends Activity {
         }).start();
 
         scanLanForPort8765();
+        scanLanForCamera8080();
 
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);

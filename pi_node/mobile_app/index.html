@@ -207,8 +207,26 @@ window.onPiDiscovered = (ip) => {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     piHost = ip;
     localStorage.setItem('rover_pi_host', ip);
+    if (!camUrl) {
+      const parts = ip.split('.');
+      if (parts.length === 4) {
+        camUrl = `http://${parts[0]}.${parts[1]}.${parts[2]}.215:8080/video`;
+      }
+    }
     if (currentWsUrl !== nextUrl || !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       connectWs();
+    }
+  }
+};
+
+window.onCamDiscovered = (url) => {
+  if (!url) return;
+  const saved = localStorage.getItem('rover_cam_url') || '';
+  if (!saved || saved !== camUrl || !camUrl) {
+    camUrl = url;
+    localStorage.setItem('rover_cam_url', url);
+    if (viewMode === 'cam') {
+      document.getElementById('camView').src = camUrl + '?t=' + Date.now();
     }
   }
 };
@@ -317,9 +335,18 @@ function setView(mode) {
   if (mode === 'cam') {
     radar.style.display = 'none';
     cam.style.display = 'block';
-    if (camUrl && cam.src !== camUrl) cam.src = camUrl;
+    if (!camUrl) {
+      const h = (piHost || '').replace(/^ws:\/\//, '').split(':')[0];
+      const parts = h.split('.');
+      if (parts.length === 4) camUrl = `http://${parts[0]}.${parts[1]}.${parts[2]}.215:8080/video`;
+      if (window.AndroidBridge && window.AndroidBridge.rescanCam) {
+        try { window.AndroidBridge.rescanCam(); } catch (_) {}
+      }
+    }
+    if (camUrl) cam.src = camUrl + '?t=' + Date.now();
   } else {
     cam.style.display = 'none';
+    cam.removeAttribute('src');
     radar.style.display = 'block';
     drawRadar(latestScan);
   }
@@ -384,11 +411,12 @@ let activePtr = null;
 let joyVector = { x: 0, y: 0 };
 let driveLoop = null;
 let lastDriveSentMs = 0;
+let lastSentCmd = [0, 0];
 
 function joyToPwm(nx, ny) {
   // nx: -1 (left)..+1 (right), ny: -1 (up/fwd)..+1 (down/rev)
   const mag = Math.hypot(nx, ny);
-  if (mag < 0.12) return [0, 0];
+  if (mag < 0.14) return [0, 0];
   const fwd = -ny;
   const turn = nx;
   // Pure skid-steer turn gets 245 PWM boost when mostly rotating in place
@@ -402,10 +430,22 @@ function joyToPwm(nx, ny) {
 }
 
 function sendJoy(force) {
-  const now = performance.now();
-  if (!force && now - lastDriveSentMs < 65) return;
-  lastDriveSentMs = now;
   const [l, r] = joyToPwm(joyVector.x, joyVector.y);
+  // Returning to center deadzone MUST send STOP immediately with zero throttle
+  if (l === 0 && r === 0) {
+    if (lastSentCmd[0] !== 0 || lastSentCmd[1] !== 0 || force) {
+      lastSentCmd = [0, 0];
+      lastDriveSentMs = performance.now();
+      sendWs({ type: 'stop' });
+    }
+    return;
+  }
+  const now = performance.now();
+  const changed = Math.abs(l - lastSentCmd[0]) > 8 || Math.abs(r - lastSentCmd[1]) > 8;
+  if (!force && !changed && (now - lastDriveSentMs < 140)) return;
+  if (!force && (now - lastDriveSentMs < 55)) return;
+  lastSentCmd = [l, r];
+  lastDriveSentMs = now;
   sendWs({ type: 'drive', left: l, right: r });
 }
 
@@ -426,6 +466,7 @@ function updateStick(clientX, clientY) {
 function resetStick() {
   activePtr = null;
   joyVector = { x: 0, y: 0 };
+  lastSentCmd = [0, 0];
   joyKnob.style.transform = 'translate(-50%, -50%)';
   clearInterval(driveLoop);
   driveLoop = null;
@@ -439,7 +480,7 @@ joyBase.addEventListener('pointerdown', (e) => {
   if (autoOn) toggleAuto(false);
   updateStick(e.clientX, e.clientY);
   sendJoy(true);
-  if (!driveLoop) driveLoop = setInterval(() => sendJoy(true), 120);
+  if (!driveLoop) driveLoop = setInterval(() => sendJoy(false), 150);
 });
 
 joyBase.addEventListener('pointermove', (e) => {
@@ -450,6 +491,8 @@ joyBase.addEventListener('pointermove', (e) => {
 
 joyBase.addEventListener('pointerup', (e) => { if (activePtr === e.pointerId) resetStick(); });
 joyBase.addEventListener('pointercancel', (e) => { if (activePtr === e.pointerId) resetStick(); });
+joyBase.addEventListener('touchend', resetStick);
+joyBase.addEventListener('touchcancel', resetStick);
 window.addEventListener('blur', resetStick);
 
 // Keyboard support for laptop fallback
