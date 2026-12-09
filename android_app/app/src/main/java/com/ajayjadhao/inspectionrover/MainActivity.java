@@ -9,17 +9,27 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Window;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private WebView webView;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener discoveryListener;
     private WifiManager.MulticastLock multicastLock;
+    private final AtomicBoolean scanning = new AtomicBoolean(false);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -37,6 +47,7 @@ public class MainActivity extends Activity {
         ws.setDomStorageEnabled(true);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         ws.setAllowFileAccess(true);
+        webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -50,11 +61,77 @@ public class MainActivity extends Activity {
         webView.loadUrl("file:///android_asset/index.html");
     }
 
+    public class AndroidBridge {
+        @JavascriptInterface
+        public void rescanPi() {
+            scanLanForPort8765();
+        }
+    }
+
     private void notifyPiIp(final String ip) {
         if (ip == null || ip.isEmpty() || webView == null) return;
         runOnUiThread(() -> webView.evaluateJavascript(
             "window.onPiDiscovered && window.onPiDiscovered('" + ip + "')", null
         ));
+    }
+
+    private void scanLanForPort8765() {
+        if (!scanning.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            ExecutorService pool = Executors.newFixedThreadPool(36);
+            final AtomicBoolean found = new AtomicBoolean(false);
+            try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                for (NetworkInterface nif : Collections.list(ifaces)) {
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    String name = nif.getName().toLowerCase();
+                    if (!(name.contains("wlan") || name.contains("ap") || name.contains("eth") || name.contains("rndis"))) {
+                        continue;
+                    }
+                    for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                        if (!(addr instanceof Inet4Address)) continue;
+                        String ip = addr.getHostAddress();
+                        if (ip == null || ip.startsWith("127.")) continue;
+                        int lastDot = ip.lastIndexOf('.');
+                        if (lastDot <= 0) continue;
+                        final String prefix = ip.substring(0, lastDot + 1);
+                        final int selfLast = Integer.parseInt(ip.substring(lastDot + 1));
+
+                        // Probe common Pi IPs (.168 first) plus full /24 sweep in parallel
+                        int[] priority = new int[]{168, 100, 101, 2, 10};
+                        for (int p : priority) {
+                            submitProbe(pool, prefix + p, found);
+                        }
+                        for (int host = 1; host <= 254; host++) {
+                            if (host == selfLast) continue;
+                            final int h = host;
+                            submitProbe(pool, prefix + h, found);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                pool.shutdown();
+                try {
+                    pool.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                scanning.set(false);
+            }
+        }).start();
+    }
+
+    private void submitProbe(ExecutorService pool, final String targetIp, final AtomicBoolean found) {
+        pool.submit(() -> {
+            if (found.get()) return;
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress(targetIp, 8765), 220);
+                if (found.compareAndSet(false, true)) {
+                    notifyPiIp(targetIp);
+                }
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     private void startPiDiscovery() {
@@ -71,6 +148,8 @@ public class MainActivity extends Activity {
             }
         }).start();
 
+        scanLanForPort8765();
+
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wifi != null && multicastLock == null) {
@@ -85,12 +164,12 @@ public class MainActivity extends Activity {
                 @Override public void onDiscoveryStarted(String regType) {}
                 @Override public void onServiceFound(NsdServiceInfo service) {
                     if (service.getServiceName() != null &&
-                        service.getServiceName().toLowerCase().contains("roverpi")) {
+                        service.getServiceName().toLowerCase().contains("rover")) {
                         nsdManager.resolveService(service, new NsdManager.ResolveListener() {
                             @Override public void onResolveFailed(NsdServiceInfo s, int err) {}
                             @Override public void onServiceResolved(NsdServiceInfo resolved) {
                                 InetAddress host = resolved.getHost();
-                                if (host != null && host.getHostAddress() != null) {
+                                if (host instanceof Inet4Address && host.getHostAddress() != null) {
                                     notifyPiIp(host.getHostAddress());
                                 }
                             }
@@ -102,7 +181,7 @@ public class MainActivity extends Activity {
                 @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
                 @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
             };
-            nsdManager.discoverServices("_workstation._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            nsdManager.discoverServices("_http._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
         } catch (Exception ignored) {
         }
     }

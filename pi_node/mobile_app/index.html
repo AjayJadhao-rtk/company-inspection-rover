@@ -203,10 +203,11 @@ let latestScan = { angles: [], ranges: [] };
 
 window.onPiDiscovered = (ip) => {
   if (!ip) return;
-  if (!localStorage.getItem('rover_pi_host') || piHost === 'roverpi.local') {
-    const nextUrl = normalizeWsUrl(ip);
+  const nextUrl = normalizeWsUrl(ip);
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
     piHost = ip;
-    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING || currentWsUrl !== nextUrl) {
+    localStorage.setItem('rover_pi_host', ip);
+    if (currentWsUrl !== nextUrl || !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       connectWs();
     }
   }
@@ -252,7 +253,12 @@ function connectWs() {
     pill.textContent = 'Offline';
     pill.className = 'pill warn';
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWs, 1800);
+    reconnectTimer = setTimeout(() => {
+      if (window.AndroidBridge && window.AndroidBridge.rescanPi) {
+        try { window.AndroidBridge.rescanPi(); } catch (_) {}
+      }
+      connectWs();
+    }, 2000);
   };
   sock.onerror = () => {
     if (ws !== sock) return;
