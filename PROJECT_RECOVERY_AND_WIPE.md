@@ -43,17 +43,10 @@ Use this document whenever you return the borrowed **Raspberry Pi 3B+** & **60 G
 2. Unplug the USB Pen Drive, plug it into your Windows laptop, and format it cleanly (or flash standard Raspberry Pi OS Lite using Raspberry Pi Imager with blank settings so zero Wi-Fi passwords, SSH keys, or project files remain).
 
 ### Option B — Remove Only Project Files, Keys, & Wi-Fi Passwords (Keep OS intact)
-SSH into `pi@roverpi.local` and run:
+Copy and run the bundled cleanup script (`pi_node/wipe_pi_before_return.sh`) on the Pi whenever you are ready to return it:
 ```bash
-sudo systemctl disable --now rover-agent.service wifi-watchdog.service || true
-sudo rm -f /etc/systemd/system/rover-agent.service /etc/systemd/system/wifi-watchdog.service /usr/local/bin/wifi-watchdog.sh
-sudo systemctl daemon-reload
-
-rm -rf ~/pi_node ~/YDLidar-SDK ~/.ssh/authorized_keys
-# Remove saved hotspot Wi-Fi profiles (replace HOTSPOT_NAME if needed):
-nmcli -t -f NAME connection show | xargs -I{} sudo nmcli connection delete "{}" || true
-history -c && cat /dev/null > ~/.bash_history
-sudo shutdown -h now
+sudo bash ~/pi_node/wipe_pi_before_return.sh --yes
 ```
+It cleanly removes `rover-agent.service`, `wifi-watchdog.service`, `~/pi_node`, `~/YDLidar-SDK`, `~/.ssh/authorized_keys`, saved `nmcli` Wi-Fi profiles, and bash history, then shuts the Pi down cleanly (`shutdown -h now`).
 
 *(Your entire codebase, firmware sketches, schematics/pinouts, and documentation remain safely preserved on GitHub for instant rebuilds later.)*

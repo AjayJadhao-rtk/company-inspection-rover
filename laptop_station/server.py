@@ -14,10 +14,12 @@ import json
 import logging
 import math
 import os
+import socket
 import sys
 import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, List, Optional, Tuple
+from urllib.parse import urlparse, urlunparse
 
 import uvicorn
 import websockets
@@ -476,8 +478,19 @@ class RoverStationState:
                 continue
 
             try:
-                log.info("Connecting to Pi 3 at %s ...", self.pi_url)
-                async with websockets.connect(self.pi_url, max_size=2**22) as ws:
+                target_url = self.pi_url
+                parsed = urlparse(target_url)
+                if parsed.hostname and not parsed.hostname.replace(".", "").isdigit():
+                    try:
+                        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 8765, socket.AF_INET, socket.SOCK_STREAM)
+                        if infos:
+                            ipv4 = infos[0][4][0]
+                            netloc = f"{ipv4}:{parsed.port}" if parsed.port else ipv4
+                            target_url = urlunparse(parsed._replace(netloc=netloc))
+                    except OSError:
+                        pass
+                log.info("Connecting to Pi 3 at %s ...", target_url)
+                async with websockets.connect(target_url, max_size=2**22) as ws:
                     self._ws = ws
                     self.pi_connected = True
                     log.info("Connected to Pi 3!")
@@ -814,7 +827,7 @@ def get_report(filename: str) -> HTMLResponse:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Company Inspection Rover Laptop Base Station")
-    parser.add_argument("--pi-ip", type=str, default="10.207.239.168", help="Raspberry Pi 3 IP address")
+    parser.add_argument("--pi-ip", type=str, default="roverpi.local", help="Raspberry Pi 3 IP or hostname (default: roverpi.local)")
     parser.add_argument("--pi-port", type=int, default=8765, help="Raspberry Pi WebSocket port")
     parser.add_argument("--lora-port", type=str, default=None, help="Heltec Base LoRa USB serial port (e.g. COM5)")
     parser.add_argument("--phone-url", type=str, default="", help="Phone IP Webcam URL (e.g. http://10.207.239.12:8080/video)")
