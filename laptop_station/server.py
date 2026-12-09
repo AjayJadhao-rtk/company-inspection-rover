@@ -11,10 +11,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
+import secrets
 import socket
 import sys
 import time
@@ -25,7 +29,7 @@ from urllib.parse import urlparse, urlunparse
 
 import uvicorn
 import websockets
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -114,6 +118,27 @@ class PiConnectReq(BaseModel):
     pi_url: str
 
 
+class AuthReq(BaseModel):
+    pin: str
+
+
+def _is_safe_lan_cam_url(url: str) -> bool:
+    """Only allow private RFC1918 LAN HTTP(S) camera streams (blocks local files, loopback & metadata SSRF)."""
+    if not url:
+        return True
+    try:
+        p = urlparse(url.strip())
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return False
+        ip = ipaddress.ip_address(p.hostname)
+        if not (ip.is_private and not ip.is_loopback and not ip.is_link_local and not ip.is_multicast):
+            return False
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return port in (80, 443, 5000, 8000, 8080, 8081)
+    except Exception:
+        return False
+
+
 class CameraReq(BaseModel):
     camera_url: str
 
@@ -160,7 +185,10 @@ class RoverStationState:
     ) -> None:
         self.pi_url = pi_url
         self.simulate = simulate
-        self.control_pin = control_pin
+        self.control_pin = (control_pin or "").strip()
+        self._token_secret = secrets.token_bytes(32)
+        self._auth_fails = 0
+        self._auth_lock_until = 0.0
         self.lora_gw = LoRaBaseGateway(port=lora_port)
         self.pi_connected = False
         self.arduino_connected = False
@@ -231,6 +259,25 @@ class RoverStationState:
                 self.inspector.set_camera_source(found)
         finally:
             self._cam_discovering = False
+
+    def issue_web_token(self, ttl_s: int = 14400) -> str:
+        exp = str(int(time.time()) + ttl_s)
+        sig = hmac.new(self._token_secret, exp.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return f"{exp}.{sig}"
+
+    def verify_web_token(self, token: str) -> bool:
+        if not self.control_pin:
+            return True
+        if not token or "." not in token:
+            return False
+        exp, sig = token.split(".", 1)
+        try:
+            if int(exp) < int(time.time()):
+                return False
+        except ValueError:
+            return False
+        expected = hmac.new(self._token_secret, exp.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return hmac.compare_digest(sig, expected)
 
     def _get_pose_and_dist(self) -> Tuple[float, float, Optional[float]]:
         p = self.slam.get_pose()
@@ -679,10 +726,61 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Company Inspection Rover Station", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        "https://rovercontrol.com",
+        "https://www.rovercontrol.com",
+        "https://ajayjadhao-rtk.github.io",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Rover-Token", "Authorization"],
 )
+
+_DASH_SEC_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "img-src 'self' data: blob:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "connect-src 'self' http://127.0.0.1:* http://localhost:* http://10.* http://192.168.*; "
+        "frame-ancestors 'none'"
+    ),
+}
+
+
+def _extract_req_token(request: Request) -> str:
+    tok = request.headers.get("X-Rover-Token", "").strip()
+    if tok:
+        return tok
+    auth_hdr = request.headers.get("Authorization", "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    q_tok = (request.query_params.get("token") or "").strip()
+    if q_tok:
+        return q_tok
+    return (request.cookies.get("rover_station_tok") or "").strip()
+
+
+@app.middleware("http")
+async def security_and_auth_middleware(request: Request, call_next):
+    path = request.url.path
+    public_paths = {"/", "/api/auth", "/api/auth/status", "/api/status"}
+    if request.method != "OPTIONS" and path not in public_paths and state is not None and state.control_pin:
+        tok = _extract_req_token(request)
+        if not state.verify_web_token(tok):
+            resp = JSONResponse({"ok": False, "error": "Unauthorized: enter Control PIN"}, status_code=401)
+            for k, v in _DASH_SEC_HEADERS.items():
+                resp.headers[k] = v
+            return resp
+    resp = await call_next(request)
+    for k, v in _DASH_SEC_HEADERS.items():
+        resp.headers[k] = v
+    return resp
 
 
 @app.get("/")
@@ -690,13 +788,67 @@ def index() -> FileResponse:
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
-@app.get("/api/status")
-def api_status() -> JSONResponse:
+@app.get("/api/auth/status")
+def api_auth_status(request: Request) -> Dict[str, object]:
     assert state is not None
+    tok = _extract_req_token(request)
+    authed = state.verify_web_token(tok)
+    return {"pin_required": bool(state.control_pin), "locked": not authed}
+
+
+@app.post("/api/auth")
+def api_auth(req: AuthReq) -> JSONResponse:
+    assert state is not None
+    now = time.time()
+    if now < state._auth_lock_until:
+        wait_s = int(max(1, state._auth_lock_until - now))
+        return JSONResponse({"ok": False, "locked": True, "error": f"Too many attempts. Wait {wait_s}s."}, status_code=429)
+    pin_try = (req.pin or "").strip()
+    if not state.control_pin or hmac.compare_digest(pin_try, state.control_pin):
+        state._auth_fails = 0
+        state._auth_lock_until = 0.0
+        tok = state.issue_web_token()
+        resp = JSONResponse({"ok": True, "locked": False, "token": tok})
+        resp.set_cookie("rover_station_tok", tok, httponly=True, samesite="lax", max_age=14400)
+        return resp
+    state._auth_fails += 1
+    if state._auth_fails >= 10:
+        state._auth_lock_until = now + 300.0
+        log.warning("SECURITY: Dashboard 300s global PIN lockout triggered")
+    elif state._auth_fails >= 5:
+        state._auth_lock_until = now + 30.0
+        log.warning("SECURITY: Dashboard 30s global PIN lockout triggered")
+    return JSONResponse({"ok": False, "locked": True, "error": "Incorrect 4-digit PIN"}, status_code=403)
+
+
+@app.get("/api/status")
+def api_status(request: Request) -> JSONResponse:
+    assert state is not None
+    authed = state.verify_web_token(_extract_req_token(request))
+    if not authed:
+        return JSONResponse({
+            "locked": True,
+            "pin_required": bool(state.control_pin),
+            "simulate": state.simulate,
+            "pi_connected": state.pi_connected,
+            "arduino_connected": state.arduino_connected,
+            "detector": state.inspector.detector_name,
+            "safety_enabled": state.safety_enabled,
+            "safety_stop": state.safety_stop,
+            "auto_explore": state.auto_explore,
+            "patrol_active": state.patrol_active,
+            "motors": [0, 0],
+            "pose": {"x": 0.0, "y": 0.0, "theta_deg": 0.0},
+            "area_m2": 0.0,
+            "scan_count": 0,
+            "events": [],
+        })
     pose = state.slam.get_pose()
     events = state.inspector.get_events()
     rec_active, rec_file, rec_dur_s, last_rec = state.inspector.get_recording_status()
     return JSONResponse({
+        "locked": False,
+        "pin_required": bool(state.control_pin),
         "simulate": state.simulate,
         "pi_url": state.pi_url,
         "pi_connected": state.pi_connected,
@@ -929,8 +1081,10 @@ async def api_pi(req: PiConnectReq) -> Dict[str, object]:
 def api_camera(req: CameraReq) -> Dict[str, object]:
     assert state is not None
     raw = req.camera_url.strip()
-    if raw and not raw.isdigit() and "://" not in raw:
+    if raw and "://" not in raw:
         raw = f"http://{raw}:8080/video" if ":" not in raw else f"http://{raw}/video"
+    if raw and not _is_safe_lan_cam_url(raw):
+        raise HTTPException(status_code=400, detail="Camera URL must be a private LAN IP HTTP(S) address")
     state.inspector.set_camera_source(raw)
     return {"ok": True, "camera_url": state.inspector.camera_source}
 

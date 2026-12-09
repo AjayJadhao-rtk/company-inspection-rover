@@ -257,7 +257,8 @@ let webUrl = localStorage.getItem('rover_web_url') || '';
 let remoteShareUrl = localStorage.getItem('rover_remote_url') || (isHttpsOrigin ? location.origin : '');
 let controlsLocked = true;
 let pinRequired = true;
-let sessionPin = sessionStorage.getItem('rover_pin') || '';
+let sessionPin = '';
+let sessionToken = sessionStorage.getItem('rover_token') || '';
 let pinEntry = '';
 let remoteDiscovering = false;
 let lanFailCount = 0;
@@ -401,9 +402,15 @@ function handleLockClick() {
     openPinModal();
   } else {
     sessionPin = '';
-    sessionStorage.removeItem('rover_pin');
+    sessionToken = '';
+    sessionStorage.removeItem('rover_token');
     sendWs({ type: 'lock' });
   }
+}
+
+function withToken(url) {
+  if (!sessionToken) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(sessionToken);
 }
 
 function requireUnlocked() {
@@ -495,7 +502,8 @@ function connectWs() {
     pill.textContent = url.startsWith('wss://') ? 'Remote Online' : 'Pi Online';
     pill.className = 'pill ok';
     sendWs({ type: 'hello', role: 'mobile' });
-    if (sessionPin) sendWs({ type: 'auth', pin: sessionPin });
+    if (sessionToken) sendWs({ type: 'auth', token: sessionToken });
+    else if (sessionPin) sendWs({ type: 'auth', pin: sessionPin });
     if (activePtr === null && !activeKey) sendWs({ type: 'stop' });
     updateLockUi();
   };
@@ -532,11 +540,17 @@ function connectWs() {
         }
         if (m.type === 'auth_result') {
           if (m.ok) {
-            if (sessionPin) sessionStorage.setItem('rover_pin', sessionPin);
+            sessionPin = '';
+            if (m.token) {
+              sessionToken = m.token;
+              sessionStorage.setItem('rover_token', sessionToken);
+            }
             closePinModal();
+            if (viewMode === 'cam') setView('cam');
           } else {
             sessionPin = '';
-            sessionStorage.removeItem('rover_pin');
+            sessionToken = '';
+            sessionStorage.removeItem('rover_token');
             pinEntry = '';
             renderPinDots();
             document.getElementById('pinErr').textContent = m.error || 'Incorrect 4-digit PIN';
@@ -609,7 +623,8 @@ function startCamPolling(shotUrl) {
   if (msg) msg.style.display = 'flex';
   const loadNext = () => {
     if (viewMode !== 'cam') return;
-    cam.src = shotUrl + '?t=' + Date.now();
+    const sep = shotUrl.includes('?') ? '&' : '?';
+    cam.src = shotUrl + sep + 't=' + Date.now();
   };
   cam.onload = () => {
     if (msg) msg.style.display = 'none';
@@ -638,12 +653,20 @@ function setView(mode) {
   if (mode === 'cam') {
     radar.style.display = 'none';
     cam.style.display = 'block';
+    const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
+    if (pinRequired && controlsLocked && isRemote) {
+      if (msg) {
+        msg.textContent = 'Camera locked - enter 4-digit PIN to view';
+        msg.style.display = 'flex';
+      }
+      openPinModal('Enter 4-digit PIN to view camera');
+      return;
+    }
     if (msg) {
       msg.textContent = 'Connecting to camera feed...';
       msg.style.display = 'flex';
     }
-    const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
-    const proxyShot = getHttpBase() + '/cam/shot.jpg';
+    const proxyShot = withToken(getHttpBase() + '/cam/shot.jpg');
     if (isRemote || !camUrl) {
       if (!isRemote && window.AndroidBridge && window.AndroidBridge.rescanCam) {
         try { window.AndroidBridge.rescanCam(); } catch (_) {}
@@ -899,7 +922,8 @@ function saveBlobRecording(blob, fname) {
 
 async function drawCamFrame(ctx, cvs, shotBase) {
   try {
-    const resp = await fetch(shotBase + '?t=' + Date.now(), { mode: 'cors' });
+    const sep = shotBase.includes('?') ? '&' : '?';
+    const resp = await fetch(shotBase + sep + 't=' + Date.now(), { mode: 'cors' });
     const bmp = await createImageBitmap(await resp.blob());
     ctx.drawImage(bmp, 0, 0, cvs.width, cvs.height);
     bmp.close();
@@ -925,7 +949,7 @@ function toggleMobileRecord() {
   }
   if (viewMode !== 'cam') setView('cam');
   const isRemote = currentWsUrl.startsWith('wss://') || isHttpsOrigin;
-  const proxyShot = getHttpBase() + '/cam/shot.jpg';
+  const proxyShot = withToken(getHttpBase() + '/cam/shot.jpg');
   const shotBase = (isRemote || !camUrl) ? proxyShot : camUrl.replace(/\/video(\?.*)?$/, '/shot.jpg');
   const cvs = document.createElement('canvas');
   cvs.width = 640; cvs.height = 360;
@@ -990,7 +1014,7 @@ function emergencyStop() {
   resetStick();
   sendWs({ type: 'auto', enabled: false });
   sendWs({ type: 'stop' });
-  try { fetch(getHttpBase() + '/api/stop?t=' + Date.now(), { keepalive: true }).catch(() => {}); } catch (_) {}
+  try { fetch(withToken(getHttpBase() + '/api/stop') + (sessionToken ? '&' : '?') + 't=' + Date.now(), { keepalive: true }).catch(() => {}); } catch (_) {}
 }
 
 function toggleAuto(force) {

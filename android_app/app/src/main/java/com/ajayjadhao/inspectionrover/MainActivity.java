@@ -18,6 +18,7 @@ import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -62,10 +63,29 @@ public class MainActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        ws.setAllowFileAccess(true);
+        ws.setAllowFileAccess(false);
+        ws.setAllowFileAccessFromFileURLs(false);
+        ws.setAllowUniversalAccessFromFileURLs(false);
+        ws.setGeolocationEnabled(false);
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                String s = uri != null ? uri.toString() : "";
+                if (s.startsWith("file:///android_asset/")) {
+                    return false;
+                }
+                if (s.startsWith("http://") || s.startsWith("https://")) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    } catch (Exception ignored) {
+                    }
+                }
+                return true;
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
@@ -158,24 +178,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String safeJsStr(String s) {
+        return s == null ? "" : s.replaceAll("[^a-zA-Z0-9.:/_-]", "");
+    }
+
     private void notifyPiIp(final String ip) {
-        if (ip == null || ip.isEmpty() || webView == null) return;
+        final String safe = safeJsStr(ip);
+        if (safe.isEmpty() || webView == null) return;
         runOnUiThread(() -> webView.evaluateJavascript(
-            "window.onPiDiscovered && window.onPiDiscovered('" + ip + "')", null
+            "window.onPiDiscovered && window.onPiDiscovered('" + safe + "')", null
         ));
     }
 
     private void notifyCamUrl(final String url) {
-        if (url == null || url.isEmpty() || webView == null) return;
+        final String safe = safeJsStr(url);
+        if (safe.isEmpty() || webView == null) return;
         runOnUiThread(() -> webView.evaluateJavascript(
-            "window.onCamDiscovered && window.onCamDiscovered('" + url + "')", null
+            "window.onCamDiscovered && window.onCamDiscovered('" + safe + "')", null
         ));
     }
 
     private void notifyWebServerUrl(final String url) {
-        if (url == null || url.isEmpty() || webView == null) return;
+        final String safe = safeJsStr(url);
+        if (safe.isEmpty() || webView == null) return;
         runOnUiThread(() -> webView.evaluateJavascript(
-            "window.onWebServerDiscovered && window.onWebServerDiscovered('" + url + "')", null
+            "window.onWebServerDiscovered && window.onWebServerDiscovered('" + safe + "')", null
         ));
     }
 

@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import concurrent.futures
 import functools
+import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
+from collections import deque
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Set, Tuple
@@ -39,6 +45,62 @@ log = logging.getLogger("rover_agent")
 
 CONTROL_PIN_DEFAULT = "2258"
 DISCOVERY_TOPIC_DEFAULT = "company-inspection-rover-ajayjadhao-live"
+MAX_WS_CLIENTS = 12
+ALLOWED_CAM_PORTS = {80, 443, 5000, 8000, 8080, 8081}
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "img-src 'self' data: blob: http://10.* http://192.168.* http://localhost:* https://*.trycloudflare.com; "
+        "connect-src 'self' ws: wss: http://10.* http://192.168.* https://*.trycloudflare.com https://ntfy.sh; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'"
+    ),
+}
+_PRIVATE_ORIGIN_RE = re.compile(
+    r"^https?://(localhost|127\.0\.0\.1|roverpi\.local|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
+    re.IGNORECASE,
+)
+
+
+def is_safe_lan_cam_url(url: str) -> bool:
+    """Validate that a camera URL targets a private RFC1918 LAN IP (prevents SSRF)."""
+    try:
+        p = urllib.parse.urlparse(url.strip())
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return False
+        ip = ipaddress.ip_address(p.hostname)
+        if not (ip.is_private and not ip.is_loopback and not ip.is_link_local and not ip.is_multicast):
+            return False
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return port in ALLOWED_CAM_PORTS
+    except Exception:
+        return False
+
+
+def is_allowed_origin(origin: str, host_hdr: str = "") -> bool:
+    """Block cross-site browser attacks (CSWSH / CORS) from untrusted external domains."""
+    o = (origin or "").strip().rstrip("/")
+    if not o or o == "null" or o.startswith("file://"):
+        return True
+    try:
+        po = urllib.parse.urlparse(o)
+        if po.scheme not in ("http", "https") or not po.netloc:
+            return False
+        if host_hdr and po.netloc.lower() == host_hdr.strip().lower():
+            return True
+        if po.scheme == "https" and (
+            po.hostname in ("rovercontrol.com", "www.rovercontrol.com", "ajayjadhao-rtk.github.io")
+            or (po.hostname and po.hostname.endswith(".trycloudflare.com"))
+        ):
+            return True
+        return bool(_PRIVATE_ORIGIN_RE.match(o))
+    except Exception:
+        return False
 
 
 def _probe_is_heltec_lora(dev: str) -> bool:
@@ -392,6 +454,9 @@ class RoverAgent:
         self.lora_port_override = lora_port_override
         self.simulate = simulate
         self.control_pin = (control_pin or "").strip()
+        self._token_secret = secrets.token_bytes(32)
+        self._global_auth_fails = 0
+        self._global_auth_lock_until = 0.0
         self.remote_url = ""
         self.clients: Set[Any] = set()
         self.client_roles: dict[Any, str] = {}
@@ -472,6 +537,25 @@ class RoverAgent:
         steer = max(-55, min(55, steer))
         return (155 - steer, 155 + steer)
 
+    def issue_token(self, ttl_s: int = 14400) -> str:
+        exp = str(int(time.time()) + ttl_s)
+        sig = hmac.new(self._token_secret, exp.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return f"{exp}.{sig}"
+
+    def verify_token(self, token: str) -> bool:
+        if not self.control_pin:
+            return True
+        if not token or "." not in token:
+            return False
+        exp, sig = token.split(".", 1)
+        try:
+            if int(exp) < int(time.time()):
+                return False
+        except ValueError:
+            return False
+        expected = hmac.new(self._token_secret, exp.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return hmac.compare_digest(sig, expected)
+
     def trigger_stop(self) -> None:
         self.auto_explore = False
         self.target_left = 0
@@ -509,6 +593,10 @@ class RoverAgent:
         self.arduino.send_motors(left, right)
 
     async def ws_handler(self, websocket: Any) -> None:
+        if len(self.clients) >= MAX_WS_CLIENTS:
+            log.warning("SECURITY: Max WebSocket client cap (%d) reached; rejecting %s", MAX_WS_CLIENTS, websocket.remote_address)
+            await websocket.close(1013, "Server busy")
+            return
         peer = websocket.remote_address
         log.info("Base station connected: %s", peer)
         self.clients.add(websocket)
@@ -516,17 +604,28 @@ class RoverAgent:
         require_pin = bool(self.control_pin)
         if not require_pin:
             self.authed_clients.add(websocket)
+        msg_window: deque[float] = deque()
         try:
             await websocket.send(json.dumps({
                 "type": "auth_status",
                 "locked": websocket not in self.authed_clients,
                 "pin_required": require_pin,
-                "remote_url": self.remote_url,
+                "remote_url": self.remote_url if websocket in self.authed_clients else "",
             }))
         except Exception:
             pass
         try:
             async for raw in websocket:
+                now_msg = time.time()
+                msg_window.append(now_msg)
+                while msg_window and (now_msg - msg_window[0]) > 2.0:
+                    msg_window.popleft()
+                if len(msg_window) > 120:
+                    log.warning("SECURITY: Rate limit exceeded by %s; disconnecting", peer)
+                    await websocket.close(1008, "Rate limit exceeded")
+                    break
+                if isinstance(raw, (bytes, str)) and len(raw) > 16384:
+                    continue
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
@@ -534,12 +633,12 @@ class RoverAgent:
 
                 mtype = msg.get("type")
                 if mtype == "hello":
-                    self.client_roles[websocket] = str(msg.get("role", "station"))
+                    self.client_roles[websocket] = str(msg.get("role", "station"))[:16]
                     await websocket.send(json.dumps({
                         "type": "auth_status",
                         "locked": websocket not in self.authed_clients,
                         "pin_required": require_pin,
-                        "remote_url": self.remote_url,
+                        "remote_url": self.remote_url if websocket in self.authed_clients else "",
                     }))
                     continue
                 elif mtype == "ping":
@@ -548,28 +647,46 @@ class RoverAgent:
                 elif mtype == "auth":
                     fails, blocked_until = self._auth_failures.get(websocket, (0, 0.0))
                     now = time.time()
-                    if now < blocked_until:
+                    if now < max(blocked_until, self._global_auth_lock_until):
+                        wait_s = int(max(1, max(blocked_until, self._global_auth_lock_until) - now))
                         await websocket.send(json.dumps({
                             "type": "auth_result",
                             "ok": False,
                             "locked": True,
-                            "error": "Too many attempts. Wait a few seconds.",
+                            "error": f"Locked due to failed attempts. Wait {wait_s}s.",
                         }))
                         continue
                     pin_try = str(msg.get("pin", "")).strip()
-                    if not require_pin or hmac.compare_digest(pin_try, self.control_pin):
+                    tok_try = str(msg.get("token", "")).strip()
+                    ok_auth = (
+                        not require_pin
+                        or hmac.compare_digest(pin_try, self.control_pin)
+                        or self.verify_token(tok_try)
+                    )
+                    if ok_auth:
                         self._auth_failures.pop(websocket, None)
+                        self._global_auth_fails = 0
+                        self._global_auth_lock_until = 0.0
                         self.authed_clients.add(websocket)
+                        tok = self.issue_token()
                         await websocket.send(json.dumps({
                             "type": "auth_result",
                             "ok": True,
                             "locked": False,
+                            "token": tok,
                             "remote_url": self.remote_url,
                         }))
                         log.info("Client unlocked controls: %s", peer)
                     else:
                         fails += 1
-                        wait_until = (now + 3.0) if fails >= 5 else 0.0
+                        self._global_auth_fails += 1
+                        wait_until = (now + 15.0) if fails >= 5 else 0.0
+                        if self._global_auth_fails >= 10:
+                            self._global_auth_lock_until = now + 300.0
+                            log.warning("SECURITY: Global 300s PIN lockout triggered by %s", peer)
+                        elif self._global_auth_fails >= 5:
+                            self._global_auth_lock_until = now + 30.0
+                            log.warning("SECURITY: Global 30s PIN lockout triggered by %s", peer)
                         self._auth_failures[websocket] = (0 if fails >= 5 else fails, wait_until)
                         await websocket.send(json.dumps({
                             "type": "auth_result",
@@ -584,8 +701,9 @@ class RoverAgent:
                     await websocket.send(json.dumps({"type": "auth_status", "locked": True, "pin_required": require_pin}))
                     continue
                 elif mtype == "stop":
-                    # Emergency STOP always permitted regardless of lock state
-                    self.trigger_stop()
+                    # Allow STOP if unlocked OR if local station; remote unauthenticated guests cannot spam stop
+                    if not require_pin or websocket in self.authed_clients:
+                        self.trigger_stop()
                     continue
 
                 if require_pin and websocket not in self.authed_clients:
@@ -597,8 +715,8 @@ class RoverAgent:
                     continue
 
                 if mtype == "drive":
-                    left_cmd = int(msg.get("left", 0))
-                    right_cmd = int(msg.get("right", 0))
+                    left_cmd = max(-255, min(255, int(msg.get("left", 0))))
+                    right_cmd = max(-255, min(255, int(msg.get("right", 0))))
                     # Ignore idle (0,0) keepalives if onboard Auto-Explore is running
                     if self.auto_explore and left_cmd == 0 and right_cmd == 0:
                         continue
@@ -623,7 +741,7 @@ class RoverAgent:
                         self.lidar.angle_offset_rad = math.radians(float(msg["angle_offset_deg"]))
                 elif mtype == "cam_config":
                     raw_cam = str(msg.get("url", "")).strip()
-                    if raw_cam.startswith(("http://", "https://")) and hasattr(self, "cam_proxy") and self.cam_proxy is not None:
+                    if is_safe_lan_cam_url(raw_cam) and hasattr(self, "cam_proxy") and self.cam_proxy is not None:
                         self.cam_proxy.set_url(raw_cam)
         except websockets.ConnectionClosed:
             pass
@@ -780,15 +898,17 @@ class LanCameraProxy:
         self._cache_bytes = b""
 
     def set_url(self, url: str) -> None:
+        if not is_safe_lan_cam_url(url):
+            log.warning("SECURITY: Blocked unsafe camera URL: %s", url)
+            return
         base = url.split("?")[0].rstrip("/")
         for suffix in ("/video", "/shot.jpg", "/videofeed"):
             if base.endswith(suffix):
                 base = base[:-len(suffix)]
-        if base.startswith(("http://", "https://")):
-            with self._lock:
-                self.base_url = base
-                self._fail_count = 0
-            log.info("LAN camera proxy target set to: %s", base)
+        with self._lock:
+            self.base_url = base
+            self._fail_count = 0
+        log.info("LAN camera proxy target set to: %s", base)
 
     def _gateway_ip(self) -> Optional[str]:
         try:
@@ -1053,47 +1173,85 @@ _STATIC_MIME = {
 }
 
 
+_STATIC_ALLOWLIST = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/manifest.webmanifest": "manifest.webmanifest",
+    "/icon.svg": "icon.svg",
+    "/sw.js": "sw.js",
+}
+
+
+def _extract_token(req_path: str, headers: Any) -> str:
+    q = urllib.parse.urlparse(req_path).query
+    if q:
+        params = urllib.parse.parse_qs(q)
+        tok = (params.get("token") or [""])[0].strip()
+        if tok:
+            return tok
+    auth_hdr = str(headers.get("Authorization", "") if hasattr(headers, "get") else "")
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    return str(headers.get("X-Rover-Token", "") if hasattr(headers, "get") else "").strip()
+
+
 async def build_http_response(
-    agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: str, req_path: str
+    agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: str, req_path: str, headers: Any = None
 ) -> Tuple[int, Dict[str, str], bytes]:
     clean_path = req_path.split("?", 1)[0] or "/"
-    cors = {
-        "Access-Control-Allow-Origin": "*",
+    hdrs = headers if headers is not None else {}
+    origin = str(hdrs.get("Origin", "") if hasattr(hdrs, "get") else "")
+    host_hdr = str(hdrs.get("Host", "") if hasattr(hdrs, "get") else "")
+    base_headers: Dict[str, str] = {
         "Cache-Control": "no-store",
+        **SECURITY_HEADERS,
     }
+    if origin and is_allowed_origin(origin, host_hdr):
+        base_headers["Access-Control-Allow-Origin"] = origin
+        base_headers["Vary"] = "Origin"
+
+    tok = _extract_token(req_path, hdrs)
+    authed = agent.verify_token(tok)
+
     if clean_path == "/api/stop":
+        if agent.control_pin and not authed:
+            return 401, {**base_headers, "Content-Type": "application/json; charset=utf-8"}, b'{"ok":false,"error":"Unauthorized"}'
         agent.trigger_stop()
         body = json.dumps({"ok": True, "stop_seq": agent.stop_seq}).encode("utf-8")
-        return 200, {**cors, "Content-Type": "application/json; charset=utf-8"}, body
+        return 200, {**base_headers, "Content-Type": "application/json; charset=utf-8"}, body
 
     if clean_path == "/api/info":
-        body = json.dumps({
+        payload: Dict[str, Any] = {
             "ok": True,
-            "remote_url": agent.remote_url,
             "pin_required": bool(agent.control_pin),
+            "locked": not authed,
             "arduino_connected": agent.arduino.connected,
             "lora_connected": agent.lora.connected,
-            "cam_available": bool(cam_proxy.base_url),
-        }).encode("utf-8")
-        return 200, {**cors, "Content-Type": "application/json; charset=utf-8"}, body
+        }
+        if authed:
+            payload["remote_url"] = agent.remote_url
+            payload["cam_available"] = bool(cam_proxy.base_url)
+        body = json.dumps(payload).encode("utf-8")
+        return 200, {**base_headers, "Content-Type": "application/json; charset=utf-8"}, body
 
     if clean_path == "/cam/shot.jpg":
+        if agent.control_pin and not authed:
+            return 401, {**base_headers, "Content-Type": "text/plain"}, b"Unauthorized: enter PIN"
         shot = await asyncio.to_thread(cam_proxy.fetch_shot)
         if not shot:
-            return 503, {**cors, "Content-Type": "text/plain"}, b"Camera offline"
-        return 200, {**cors, "Content-Type": "image/jpeg"}, shot
+            return 503, {**base_headers, "Content-Type": "text/plain"}, b"Camera offline"
+        return 200, {**base_headers, "Content-Type": "image/jpeg"}, shot
 
-    rel = "index.html" if clean_path == "/" else clean_path.lstrip("/")
-    safe_rel = os.path.normpath(rel)
-    if safe_rel.startswith("..") or os.path.isabs(safe_rel):
-        return 403, {**cors, "Content-Type": "text/plain"}, b"Forbidden"
-    fpath = os.path.join(app_dir, safe_rel)
+    allowed_file = _STATIC_ALLOWLIST.get(clean_path)
+    if not allowed_file:
+        return 404, {**base_headers, "Content-Type": "text/plain"}, b"Not found"
+    fpath = os.path.join(app_dir, allowed_file)
     if not os.path.isfile(fpath):
-        return 404, {**cors, "Content-Type": "text/plain"}, b"Not found"
+        return 404, {**base_headers, "Content-Type": "text/plain"}, b"Not found"
     ext = os.path.splitext(fpath)[1].lower()
     ctype = _STATIC_MIME.get(ext, "application/octet-stream")
     with open(fpath, "rb") as f:
-        return 200, {**cors, "Content-Type": ctype}, f.read()
+        return 200, {**base_headers, "Content-Type": ctype}, f.read()
 
 
 def make_ws_http_handler(agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: str):
@@ -1103,9 +1261,20 @@ def make_ws_http_handler(agent: RoverAgent, cam_proxy: LanCameraProxy, app_dir: 
         is_legacy = isinstance(arg1, str)
         raw_path = arg1 if is_legacy else getattr(arg2, "path", "/")
         headers = arg2 if is_legacy else getattr(arg2, "headers", {})
+        origin = str(headers.get("Origin", "") if hasattr(headers, "get") else "")
+        host_hdr = str(headers.get("Host", "") if hasattr(headers, "get") else "")
+
         if str(headers.get("Upgrade", "")).lower() == "websocket":
+            if origin and not is_allowed_origin(origin, host_hdr):
+                log.warning("SECURITY: Rejected untrusted WebSocket Origin: %s", origin)
+                if is_legacy:
+                    return (HTTPStatus.FORBIDDEN, [("Content-Type", "text/plain")], b"Forbidden Origin")
+                from websockets.datastructures import Headers
+                from websockets.http11 import Response
+                return Response(403, "Forbidden", Headers([("Content-Type", "text/plain")]), b"Forbidden Origin")
             return None
-        status, resp_headers, body = await build_http_response(agent, cam_proxy, app_dir, raw_path)
+
+        status, resp_headers, body = await build_http_response(agent, cam_proxy, app_dir, raw_path, headers=headers)
         if is_legacy:
             return (HTTPStatus(status), list(resp_headers.items()), body)
         from websockets.datastructures import Headers
@@ -1125,32 +1294,46 @@ class _MobileAppHandler(SimpleHTTPRequestHandler):
     }
 
     def do_GET(self) -> None:
-        clean = self.path.split("?", 1)[0]
+        clean = self.path.split("?", 1)[0] or "/"
+        tok = _extract_token(self.path, self.headers)
+        authed = self.agent_ref.verify_token(tok) if self.agent_ref is not None else False
         if clean == "/api/stop" and self.agent_ref is not None:
+            if self.agent_ref.control_pin and not authed:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"Unauthorized"}')
+                return
             self.agent_ref.trigger_stop()
             body = json.dumps({"ok": True, "stop_seq": self.agent_ref.stop_seq}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
             return
         if clean == "/api/info" and self.agent_ref is not None:
-            body = json.dumps({
+            payload: Dict[str, Any] = {
                 "ok": True,
-                "remote_url": self.agent_ref.remote_url,
                 "pin_required": bool(self.agent_ref.control_pin),
+                "locked": not authed,
                 "arduino_connected": self.agent_ref.arduino.connected,
                 "lora_connected": self.agent_ref.lora.connected,
-                "cam_available": bool(self.cam_proxy_ref and self.cam_proxy_ref.base_url),
-            }).encode("utf-8")
+            }
+            if authed:
+                payload["remote_url"] = self.agent_ref.remote_url
+                payload["cam_available"] = bool(self.cam_proxy_ref and self.cam_proxy_ref.base_url)
+            body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
             return
         if clean == "/cam/shot.jpg" and self.cam_proxy_ref is not None:
+            if self.agent_ref is not None and self.agent_ref.control_pin and not authed:
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b"Unauthorized")
+                return
             shot = self.cam_proxy_ref.fetch_shot()
             if not shot:
                 self.send_response(503)
@@ -1159,14 +1342,25 @@ class _MobileAppHandler(SimpleHTTPRequestHandler):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(shot)
+            return
+        if clean not in _STATIC_ALLOWLIST:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"Not found")
             return
         super().do_GET()
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        origin = str(self.headers.get("Origin", ""))
+        host_hdr = str(self.headers.get("Host", ""))
+        if origin and is_allowed_origin(origin, host_hdr):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         super().end_headers()
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -1270,7 +1464,7 @@ async def main_async(args: argparse.Namespace) -> None:
         "0.0.0.0",
         args.port,
         process_request=make_ws_http_handler(agent, cam_proxy, app_dir),
-        max_size=2**22,
+        max_size=65536,
         compression=None,
         ping_interval=15,
         ping_timeout=15,

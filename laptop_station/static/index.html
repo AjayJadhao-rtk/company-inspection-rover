@@ -67,7 +67,7 @@
 
   <div class="card">
     <h2>Mobile Phone Inspection Feed</h2>
-    <img class="feed cam-feed" src="/api/camera.mjpg" alt="Camera Stream"/>
+    <img id="camImg" class="feed cam-feed" src="/api/camera.mjpg" alt="Camera Stream"/>
     <div class="row">
       <input id="camUrl" type="text" placeholder="Auto-discovering http://...:8080/video"/>
       <button onclick="setCamera()">Set Cam</button>
@@ -124,6 +124,15 @@
   </div>
 </div>
 
+<div id="pinGate" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,0.86);z-index:50;align-items:center;justify-content:center;">
+  <div class="card" style="width:310px;text-align:center;">
+    <h2>Rover Control PIN Required</h2>
+    <input id="pinGateInput" type="password" maxlength="8" inputmode="numeric" placeholder="Enter 4-digit PIN" onkeydown="if(event.key==='Enter')unlockDash()"/>
+    <div id="pinGateErr" style="color:#f87171;font-size:12px;min-height:16px;"></div>
+    <button class="success" onclick="unlockDash()">Unlock Dashboard</button>
+  </div>
+</div>
+
 <script>
 let autoMode = false;
 let patrolMode = false;
@@ -133,13 +142,88 @@ let dsOn = false;
 let recOn = false;
 let lidarDeg = 180;
 let activeKey = null;
+let dashTok = sessionStorage.getItem('rover_dash_tok') || '';
+let dashLocked = false;
 
-async function post(url, body) {
-  const res = await fetch(url, {
+function withTok(url) {
+  if (!dashTok) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(dashTok);
+}
+
+function showPinGate(err) {
+  dashLocked = true;
+  const el = document.getElementById('pinGate');
+  el.style.display = 'flex';
+  document.getElementById('pinGateErr').textContent = err || '';
+}
+
+async function unlockDash() {
+  const pin = (document.getElementById('pinGateInput').value || '').trim();
+  const res = await fetch('/api/auth', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pin})
+  });
+  const data = await res.json();
+  if (res.ok && data.ok) {
+    dashTok = data.token || '';
+    if (dashTok) sessionStorage.setItem('rover_dash_tok', dashTok);
+    dashLocked = false;
+    document.getElementById('pinGate').style.display = 'none';
+    document.getElementById('pinGateInput').value = '';
+    document.getElementById('camImg').src = withTok('/api/camera.mjpg');
+  } else {
+    document.getElementById('pinGateErr').textContent = data.error || 'Incorrect PIN';
+  }
+}
+
+function setSafeLink(elId, href, prefix, label, isDownload) {
+  const box = document.getElementById(elId);
+  if (!box) return;
+  box.textContent = '';
+  if (prefix) box.appendChild(document.createTextNode(prefix));
+  const a = document.createElement('a');
+  a.href = href;
+  a.textContent = label;
+  a.style.color = '#60a5fa';
+  a.style.fontWeight = '600';
+  if (isDownload) a.setAttribute('download', '');
+  else { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+  box.appendChild(a);
+}
+
+function renderEventsSafe(events) {
+  const evBox = document.getElementById('events');
+  if (!evBox) return;
+  evBox.textContent = '';
+  for (const ev of (events || [])) {
+    const div = document.createElement('div');
+    const cls = String(ev.category || '').split(' ')[0].replace(/[^a-zA-Z0-9_-]/g, '');
+    div.className = 'ev ' + cls;
+    const st = document.createElement('strong');
+    st.textContent = String(ev.category || '');
+    div.appendChild(st);
+    div.appendChild(document.createTextNode(`: ${ev.label || ''} @ (${ev.pose_x}, ${ev.pose_y})m `));
+    const sp = document.createElement('span');
+    sp.style.color = '#94a3b8';
+    sp.textContent = String(ev.timestamp || '');
+    div.appendChild(sp);
+    evBox.appendChild(div);
+  }
+}
+
+async function post(url, body) {
+  const headers = {'Content-Type': 'application/json'};
+  if (dashTok) headers['X-Rover-Token'] = dashTok;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
     body: JSON.stringify(body || {})
   });
+  if (res.status === 401) {
+    showPinGate('Enter 4-digit PIN to control rover');
+    throw new Error('Unauthorized');
+  }
   return res.json();
 }
 
@@ -185,8 +269,7 @@ async function toggleRecord() {
   const res = await post('/api/record', {enabled: !recOn});
   recOn = !!res.recording;
   if (!recOn && res.url) {
-    document.getElementById('recLink').innerHTML =
-      `<a href="${res.url}" download style="color:#60a5fa;font-weight:600;">Download ${res.filename}</a>`;
+    setSafeLink('recLink', withTok(res.url), '', 'Download ' + (res.filename || 'video.mp4'), true);
   }
 }
 
@@ -228,8 +311,7 @@ async function generateReport() {
   const name = document.getElementById('compName').value || 'Company Facility Inspection';
   const res = await post('/api/report', {company_name: name});
   if (res.url) {
-    document.getElementById('reportLink').innerHTML =
-      `Report ready: <a href="${res.url}" target="_blank" style="color:#60a5fa;font-weight:600;">Open ${res.filename}</a>`;
+    setSafeLink('reportLink', withTok(res.url), 'Report ready: ', 'Open ' + (res.filename || 'report'), false);
   }
 }
 
@@ -253,12 +335,19 @@ document.addEventListener('keyup', (e) => {
 });
 
 setInterval(() => {
-  document.getElementById('mapImg').src = '/api/map.png?t=' + Date.now();
+  if (!dashLocked) document.getElementById('mapImg').src = withTok('/api/map.png') + (dashTok ? '&' : '?') + 't=' + Date.now();
 }, 350);
 
 setInterval(async () => {
   try {
-    const s = await (await fetch('/api/status')).json();
+    const hdrs = dashTok ? {'X-Rover-Token': dashTok} : {};
+    const s = await (await fetch('/api/status', {headers: hdrs})).json();
+    if (s.locked) {
+      if (!dashLocked) showPinGate();
+    } else if (dashLocked) {
+      dashLocked = false;
+      document.getElementById('pinGate').style.display = 'none';
+    }
     const piPill = document.getElementById('piPill');
     piPill.textContent = s.simulate ? 'Mode: SIMULATED' : (s.pi_connected ? 'Pi 3: Connected' : 'Pi 3: Disconnected');
     piPill.className = 'pill ' + (s.pi_connected ? 'ok' : 'warn');
@@ -320,8 +409,7 @@ setInterval(async () => {
     rBtn.textContent = recOn ? `Stop Recording (${s.recording_duration_s || 0}s)` : 'Record Video: OFF';
     rBtn.className = recOn ? 'danger' : 'secondary';
     if (!recOn && s.last_recording) {
-      document.getElementById('recLink').innerHTML =
-        `<a href="/recordings/${s.last_recording}" download style="color:#60a5fa;font-weight:600;">${s.last_recording}</a>`;
+      setSafeLink('recLink', withTok('/recordings/' + encodeURIComponent(s.last_recording)), '', s.last_recording, true);
     }
 
     behaviorMode = s.behavior_mode || 'manual';
@@ -344,14 +432,10 @@ setInterval(async () => {
     }
 
     if (s.last_report) {
-      document.getElementById('reportLink').innerHTML =
-        `Latest report: <a href="/reports/${s.last_report}" target="_blank" style="color:#60a5fa;font-weight:600;">Open ${s.last_report}</a>`;
+      setSafeLink('reportLink', withTok('/reports/' + encodeURIComponent(s.last_report)), 'Latest report: ', 'Open ' + s.last_report, false);
     }
 
-    const evBox = document.getElementById('events');
-    evBox.innerHTML = s.events.map(ev =>
-      `<div class="ev ${ev.category.split(' ')[0]}"><strong>${ev.category}</strong>: ${ev.label} @ (${ev.pose_x}, ${ev.pose_y})m <span style="color:#94a3b8">${ev.timestamp}</span></div>`
-    ).join('');
+    renderEventsSafe(s.events);
   } catch (_) {}
 }, 500);
 </script>
