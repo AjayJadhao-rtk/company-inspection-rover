@@ -207,6 +207,9 @@ class RoverStationState:
         self.min_front_m: Optional[float] = None
         self.ultra_cm: Optional[float] = None
         self.imu_yaw_deg: Optional[float] = None
+        self.gas_raw: Optional[int] = 145 if simulate else None
+        self.gas_pct: Optional[float] = 14.2 if simulate else None
+        self.gas_alert: bool = False
         self.lora_connected = False
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
@@ -668,6 +671,12 @@ class RoverStationState:
                         self.safety_reason = str(msg.get("safety_reason", ""))
                         self.ultra_cm = msg.get("ultra_cm", None)
                         self.imu_yaw_deg = msg.get("imu_yaw_deg", None)
+                        self.gas_raw = msg.get("gas_raw", None)
+                        self.gas_pct = msg.get("gas_pct", None)
+                        self.gas_alert = bool(msg.get("gas_alert", False))
+                        if self.gas_alert and self.gas_raw is not None:
+                            gpct = float(self.gas_pct) if self.gas_pct is not None else round(int(self.gas_raw) / 1023.0 * 100.0, 1)
+                            self.inspector.log_gas_alert(gpct, int(self.gas_raw))
                         motors = msg.get("motors", [0, 0])
                         self.last_motors = (int(motors[0]), int(motors[1]))
                         scan = msg.get("scan", {})
@@ -835,6 +844,9 @@ def api_status(request: Request) -> JSONResponse:
             "detector": state.inspector.detector_name,
             "safety_enabled": state.safety_enabled,
             "safety_stop": state.safety_stop,
+            "gas_raw": None,
+            "gas_pct": None,
+            "gas_alert": False,
             "auto_explore": state.auto_explore,
             "patrol_active": state.patrol_active,
             "motors": [0, 0],
@@ -874,6 +886,9 @@ def api_status(request: Request) -> JSONResponse:
         "min_front_m": round(state.min_front_m, 2) if state.min_front_m is not None else None,
         "ultra_cm": round(state.ultra_cm, 1) if state.ultra_cm is not None else None,
         "imu_yaw_deg": round(state.imu_yaw_deg, 1) if state.imu_yaw_deg is not None else None,
+        "gas_raw": int(state.gas_raw) if state.gas_raw is not None else None,
+        "gas_pct": round(float(state.gas_pct), 1) if state.gas_pct is not None else None,
+        "gas_alert": bool(state.gas_alert),
         "lora_connected": state.lora_connected,
         "lora_gw_connected": state.lora_gw.connected,
         "lora_rssi_dbm": state.lora_gw.rssi_dbm,

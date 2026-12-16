@@ -190,7 +190,7 @@ def detect_ports(
 
 
 class ArduinoBridge:
-    """Thread-safe serial bridge to Arduino Mega (motors + HC-SR04 + MPU-6050)."""
+    """Thread-safe serial bridge to Arduino Mega (motors + HC-SR04 + MPU-6050 + MQ-2)."""
 
     def __init__(self, port: Optional[str], baudrate: int = 115200, simulate: bool = False) -> None:
         self.port = port
@@ -203,6 +203,8 @@ class ArduinoBridge:
         self.connected = False
         self.ultra_cm: Optional[float] = None
         self.imu_yaw_deg: Optional[float] = None
+        self.gas_raw: Optional[int] = None
+        self.gas_pct: Optional[float] = None
         self.last_sensor_ts = 0.0
         self._rx_buf = ""
 
@@ -211,6 +213,8 @@ class ArduinoBridge:
             self.connected = True
             self.ultra_cm = 120.0
             self.imu_yaw_deg = 0.0
+            self.gas_raw = 145
+            self.gas_pct = 14.2
             log.info("ArduinoBridge running in SIMULATE mode.")
             return True
         if not self.port:
@@ -260,10 +264,17 @@ class ArduinoBridge:
                 self.imu_yaw_deg = round(float(parts[2]), 1)
             except ValueError:
                 pass
+        if len(parts) >= 4:
+            try:
+                raw_g = max(0, min(1023, int(float(parts[3].strip()))))
+                self.gas_raw = raw_g
+                self.gas_pct = round(raw_g / 1023.0 * 100.0, 1)
+            except ValueError:
+                pass
         self.last_sensor_ts = time.time()
 
     def poll_sensors(self) -> None:
-        """Non-blocking read of pending SENS,<ultra_cm>,<yaw_deg> lines from Mega."""
+        """Non-blocking read of pending SENS,<ultra_cm>,<yaw_deg>,<gas_raw> lines from Mega."""
         if self.simulate or not self._ser or not self.connected:
             return
         try:
@@ -438,6 +449,7 @@ class RoverAgent:
         lora: Optional[LoRaBridge] = None,
         safety_stop_m: float = 0.42,
         ultra_stop_cm: float = 30.0,
+        gas_threshold: int = 420,
         arduino_port_override: Optional[str] = None,
         lidar_port_override: Optional[str] = None,
         lora_port_override: Optional[str] = None,
@@ -449,6 +461,7 @@ class RoverAgent:
         self.lora = lora or LoRaBridge()
         self.safety_stop_m = safety_stop_m
         self.ultra_stop_cm = ultra_stop_cm
+        self.gas_threshold = max(50, min(1023, int(gas_threshold)))
         self.arduino_port_override = arduino_port_override
         self.lidar_port_override = lidar_port_override
         self.lora_port_override = lora_port_override
@@ -841,6 +854,9 @@ class RoverAgent:
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
+                    "gas_raw": self.arduino.gas_raw,
+                    "gas_pct": self.arduino.gas_pct,
+                    "gas_alert": bool(self.arduino.gas_raw is not None and self.arduino.gas_raw >= self.gas_threshold),
                 }
                 station_data: Optional[str] = None
                 mobile_data: Optional[str] = None
@@ -1429,6 +1445,7 @@ async def main_async(args: argparse.Namespace) -> None:
         lora=lora,
         safety_stop_m=args.safety_stop,
         ultra_stop_cm=args.ultra_stop_cm,
+        gas_threshold=args.gas_threshold,
         arduino_port_override=args.arduino_port,
         lidar_port_override=args.lidar_port,
         lora_port_override=args.lora_port,
@@ -1513,6 +1530,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-port", type=str, default=None, help="Heltec ESP32 LoRa OLED USB serial port")
     parser.add_argument("--safety-stop", type=float, default=0.42, help="Front LiDAR safety stop (meters)")
     parser.add_argument("--ultra-stop-cm", type=float, default=30.0, help="Front HC-SR04 safety stop (cm)")
+    parser.add_argument("--gas-threshold", type=int, default=420, help="MQ-2 ADC threshold (0..1023) for gas alert")
     parser.add_argument("--min-range", type=float, default=0.14, help="Ignore LiDAR hits closer than this (meters)")
     parser.add_argument("--lidar-offset-deg", type=float, default=180.0, help="Rotate LiDAR 0-deg heading offset")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated LiDAR/Arduino")

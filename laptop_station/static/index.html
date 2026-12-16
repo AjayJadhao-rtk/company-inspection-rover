@@ -51,6 +51,7 @@
     <span id="safePill" class="pill">Front: --</span>
     <span id="ultraPill" class="pill">US: --</span>
     <span id="imuPill" class="pill">IMU: --</span>
+    <span id="gasPill" class="pill">Gas: --</span>
     <span id="loraPill" class="pill">LoRa: Standby</span>
   </div>
 </header>
@@ -368,6 +369,16 @@ setInterval(async () => {
     const iPill = document.getElementById('imuPill');
     iPill.textContent = 'IMU: ' + (s.imu_yaw_deg !== null && s.imu_yaw_deg !== undefined ? s.imu_yaw_deg + '\u00B0' : '--');
     iPill.className = 'pill ' + (s.imu_yaw_deg !== null && s.imu_yaw_deg !== undefined ? 'ok' : '');
+
+    const gPill = document.getElementById('gasPill');
+    if (s.gas_pct !== null && s.gas_pct !== undefined) {
+      const gPct = Math.round(s.gas_pct);
+      gPill.textContent = s.gas_alert ? ('GAS ALERT: ' + gPct + '%') : ('Gas: ' + gPct + '%');
+      gPill.className = 'pill ' + (s.gas_alert ? 'warn' : 'ok');
+    } else {
+      gPill.textContent = 'Gas: --';
+      gPill.className = 'pill';
+    }
 
     const lPill = document.getElementById('loraPill');
     if (s.lora_gw_connected && s.lora_rssi_dbm !== null) {

@@ -30,7 +30,10 @@
  *     P                          Ping -> replies PONG
  *     Z                          Zero IMU yaw heading -> replies OK,ZERO
  *   TX:
- *     SENS,<ultra_cm>,<yaw_deg>  (every 100 ms; -1.0 if ultrasonic N/A, NA if IMU N/A)
+ *     SENS,<ultra_cm>,<yaw_deg>,<gas_raw>  (every 100 ms; -1.0 if ultrasonic N/A, NA if IMU N/A, 0..1023 MQ-2 ADC)
+ *
+ *   MQ-2 Gas Sensor Wiring (Arduino Mega):
+ *     VCC -> 5V, GND -> GND, AO -> A0
  */
 
 #include <Wire.h>
@@ -45,6 +48,7 @@ const int IN4 = 25;
 
 const int ULTRA_TRIG = 8;
 const int ULTRA_ECHO = 9;
+const int MQ2_PIN = A0;
 
 const uint8_t MPU_ADDR = 0x68;
 const unsigned long WATCHDOG_TIMEOUT_MS = 1000;
@@ -58,6 +62,7 @@ bool imuReady = false;
 float gyroZBias = 0.0f;
 float yawDeg = 0.0f;
 float ultraCm = -1.0f;
+int gasRaw = 0;
 
 String inputBuffer = "";
 
@@ -213,10 +218,20 @@ void publishSensors() {
   }
   Serial.print(",");
   if (imuReady) {
-    Serial.println(yawDeg, 1);
+    Serial.print(yawDeg, 1);
   } else {
-    Serial.println("NA");
+    Serial.print("NA");
   }
+  Serial.print(",");
+  Serial.println(gasRaw);
+}
+
+int readMq2Raw() {
+  long sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum += analogRead(MQ2_PIN);
+  }
+  return (int)(sum / 4);
 }
 
 void handleCommand(const String &rawCmd) {
@@ -300,6 +315,7 @@ void loop() {
   if (nowMs - lastSensorPubMs >= SENSOR_PUBLISH_MS) {
     lastSensorPubMs = nowMs;
     ultraCm = readUltrasonicCm();
+    gasRaw = readMq2Raw();
     publishSensors();
   }
 

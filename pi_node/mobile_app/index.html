@@ -149,6 +149,7 @@
       <span id="frontPill" class="pill">Front: --</span>
       <span id="usPill" class="pill">US: --</span>
       <span id="imuPill" class="pill">0&deg;</span>
+      <span id="gasPill" class="pill">Gas: --</span>
     </div>
     <button class="icon-btn" onclick="openSettings()" title="Settings">&#9881;</button>
   </div>
@@ -597,6 +598,17 @@ function updateButtons(m) {
   uPill.className = 'pill ' + (m.ultra_cm !== null && m.ultra_cm < 30 ? 'warn' : '');
 
   document.getElementById('imuPill').textContent = (m.imu_yaw_deg !== null && m.imu_yaw_deg !== undefined ? Math.round(m.imu_yaw_deg) + '\u00B0' : '--');
+
+  const gPill = document.getElementById('gasPill');
+  if (m.gas_pct !== null && m.gas_pct !== undefined) {
+    const gPct = Math.round(m.gas_pct);
+    gPill.textContent = m.gas_alert ? ('GAS ALERT: ' + gPct + '%') : ('Gas: ' + gPct + '%');
+    gPill.className = 'pill ' + (m.gas_alert ? 'warn' : 'ok');
+  } else {
+    gPill.textContent = 'Gas: --';
+    gPill.className = 'pill';
+  }
+
   document.getElementById('ardTxt').textContent = m.arduino_connected ? 'Mega: Ready' : 'Mega: Offline';
   document.getElementById('pwmTxt').textContent = `PWM: ${m.motors ? m.motors[0] : 0}, ${m.motors ? m.motors[1] : 0}` + (m.safety_stop ? ' (STOP)' : '');
 

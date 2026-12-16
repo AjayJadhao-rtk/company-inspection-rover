@@ -312,8 +312,7 @@ class VisionInspector:
             self.events.append(ev)
         self.marker_callback(category, label)
 
-    def log_clearance_alert(self, sensor_tag: str, dist_m: float, label_prefix: str) -> None:
-        """Log close obstacle / blocked aisle alert from LiDAR or HC-SR04 Ultrasonic."""
+    def _get_alert_canvas(self) -> np.ndarray:
         frame = None
         with self._lock:
             if self._latest_jpeg:
@@ -321,6 +320,11 @@ class VisionInspector:
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
             frame = np.zeros((240, 420, 3), dtype=np.uint8)
+        return frame
+
+    def log_clearance_alert(self, sensor_tag: str, dist_m: float, label_prefix: str) -> None:
+        """Log close obstacle / blocked aisle alert from LiDAR or HC-SR04 Ultrasonic."""
+        frame = self._get_alert_canvas()
         cv2.putText(frame, f"{sensor_tag} OBSTACLE: {dist_m:.2f}m", (15, 40),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.72, (40, 40, 255), 2)
         self._maybe_log_event("Safety Alert", f"{label_prefix} ({dist_m:.2f}m)", 1.0, frame)
@@ -332,6 +336,14 @@ class VisionInspector:
     def log_ultrasonic_alert(self, ultra_dist_m: float) -> None:
         """Log close glass/low obstacle detected by HC-SR04 ultrasonic sensor."""
         self.log_clearance_alert("ULTRASONIC", ultra_dist_m, "Ultrasonic obstacle/glass")
+
+    def log_gas_alert(self, gas_pct: float, gas_raw: int) -> None:
+        """Log combustible gas / smoke hazard detected by MQ-2 sensor."""
+        frame = self._get_alert_canvas()
+        cv2.putText(frame, f"MQ-2 GAS ALERT: {gas_pct:.1f}% ({gas_raw}/1023)", (15, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.68, (0, 140, 255), 2)
+        conf = min(1.0, max(0.55, float(gas_pct) / 100.0))
+        self._maybe_log_event("Hazard", "MQ-2 Gas / Smoke Leak", conf, frame)
 
     def _loop(self) -> None:
         while self._running:
