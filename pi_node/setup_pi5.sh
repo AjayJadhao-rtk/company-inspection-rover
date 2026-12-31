@@ -10,7 +10,6 @@ if command -v nmcli >/dev/null 2>&1; then
 [connection]
 wifi.powersave = 2
 EOF
-  sudo systemctl restart NetworkManager || true
 fi
 sudo iw dev wlan0 set power_save off 2>/dev/null || true
 
@@ -19,7 +18,7 @@ echo "[2/6] Installing Raspberry Pi 5 system dependencies..."
 sudo apt-get update
 sudo apt-get install -y \
   git cmake pkg-config swig build-essential python3-dev python3-pip python3-venv \
-  python3-picamera2 python3-opencv libcamera-apps chromium || \
+  python3-picamera2 python3-opencv chromium || \
   sudo apt-get install -y git cmake pkg-config swig build-essential python3-dev python3-pip python3-venv python3-opencv
 
 # 3. Serial port permissions for Arduino Mega, YDLIDAR G2, & Heltec LoRa
@@ -30,23 +29,23 @@ sudo usermod -aG dialout,video "$USER"
 echo "[4/6] Creating Python venv and installing packages..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 python3 -m venv --system-site-packages "$SCRIPT_DIR/venv"
-source "$SCRIPT_DIR/venv/bin/activate"
-pip install --upgrade pip
-pip install -r "$SCRIPT_DIR/requirements.txt"
+VPY="$SCRIPT_DIR/venv/bin/python"
+"$VPY" -m pip install --upgrade pip
+"$VPY" -m pip install -r "$SCRIPT_DIR/requirements.txt"
 
-# 5. Build and install YDLidar-SDK Python bindings (quad-core Pi 5 build!)
-echo "[5/6] Building YDLidar-SDK with make -j4..."
+# 5. Build and install YDLidar-SDK Python bindings (-j2 avoids peak power spikes on USB-C supplies)
+echo "[5/6] Building YDLidar-SDK with make -j2..."
 SDK_DIR="$HOME/YDLidar-SDK"
 if [ ! -d "$SDK_DIR" ]; then
-  git clone https://github.com/YDLIDAR/YDLidar-SDK.git "$SDK_DIR"
+  git clone --depth=1 https://github.com/YDLIDAR/YDLidar-SDK.git "$SDK_DIR"
 fi
 cd "$SDK_DIR"
 mkdir -p build && cd build
 cmake ..
-make -j4
+make -j2
 sudo make install
 cd "$SDK_DIR"
-pip install --no-build-isolation .
+"$VPY" -m pip install --no-build-isolation .
 if [ -f /usr/local/startup/initenv.sh ]; then
   sudo bash /usr/local/startup/initenv.sh || true
 fi
