@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"/>
+<title>AegisTrack — Rover Touch Face</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #070b14; color: #f8fafc;
+    font-family: system-ui, -apple-system, sans-serif;
+  }
+  .screen {
+    height: 100%; display: grid;
+    grid-template-rows: auto 1fr auto auto;
+    padding: 10px 14px; gap: 10px;
+  }
+  .top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .brand { font-size: 15px; font-weight: 800; letter-spacing: .5px; color: #38bdf8; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: #1e293b; border: 1px solid #334155; color: #cbd5e1;
+  }
+  .pill.ok { background: rgba(16,185,129,.18); border-color: #10b981; color: #6ee7b7; }
+  .pill.warn { background: rgba(239,68,68,.22); border-color: #ef4444; color: #fca5a5; }
+
+  .face-card {
+    background: radial-gradient(circle at 50% 45%, #0f1c33 0%, #060a12 85%);
+    border: 2px solid #1e293b; border-radius: 22px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; overflow: hidden; padding: 12px;
+  }
+  .eyes { display: flex; align-items: center; justify-content: center; gap: 54px; }
+  .eye {
+    width: 96px; height: 96px; border-radius: 28px;
+    background: #38bdf8; box-shadow: 0 0 34px rgba(56,189,248,.65);
+    position: relative; transition: all .22s ease;
+  }
+  .eye.blink { height: 14px; border-radius: 10px; }
+  .eye.scan { height: 54px; border-radius: 18px; background: #22c55e; box-shadow: 0 0 34px rgba(34,197,94,.7); }
+  .eye.warn { height: 68px; background: #f59e0b; box-shadow: 0 0 34px rgba(245,158,11,.7); transform: rotate(8deg); }
+  .eye.warn.right { transform: rotate(-8deg); }
+  .eye.gas { height: 104px; width: 104px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 42px rgba(239,68,68,.85); }
+  .eye.stop { height: 20px; border-radius: 12px; background: #ef4444; box-shadow: 0 0 24px rgba(239,68,68,.55); }
+  .pupil {
+    width: 32px; height: 32px; border-radius: 50%;
+    background: #060b14; position: absolute; top: 24px; left: 32px;
+    transition: transform .25s ease;
+  }
+  .mouth {
+    width: 82px; height: 22px; margin-top: 22px;
+    border-bottom: 6px solid #38bdf8; border-radius: 0 0 40px 40px;
+    transition: all .22s ease;
+  }
+  .mouth.warn { border-bottom: none; border-top: 6px solid #f59e0b; border-radius: 40px 40px 0 0; }
+  .mouth.gas { width: 42px; height: 42px; border: 6px solid #ef4444; border-radius: 50%; }
+  .mood-txt {
+    margin-top: 14px; font-size: 15px; font-weight: 700; letter-spacing: .6px; color: #94a3b8;
+  }
+
+  .metrics {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+  }
+  .metric {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 8px 10px; text-align: center;
+  }
+  .metric span { display: block; font-size: 11px; color: #94a3b8; }
+  .metric strong { font-size: 15px; color: #f8fafc; }
+
+  .controls { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 10px; }
+  .btn {
+    border: none; border-radius: 14px; padding: 14px 10px;
+    font-size: 15px; font-weight: 800; color: #fff; cursor: pointer;
+    background: #1e293b; border: 1px solid #334155;
+  }
+  .btn.auto { background: #2563eb; }
+  .btn.safe { background: #059669; }
+  .btn.stop { background: #dc2626; font-size: 18px; letter-spacing: 1px; box-shadow: 0 0 22px rgba(220,38,38,.45); }
+  .btn:active { transform: scale(.97); }
+
+  .pin-overlay {
+    position: fixed; inset: 0; background: rgba(7,11,20,.92);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+  }
+  .pin-box {
+    background: #0f172a; border: 1px solid #334155; border-radius: 18px;
+    padding: 16px; width: 290px; text-align: center;
+  }
+  .pin-dots { font-size: 26px; letter-spacing: 10px; margin: 10px 0; min-height: 34px; color: #38bdf8; }
+  .keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .keypad button {
+    height: 48px; border-radius: 10px; border: 1px solid #334155;
+    background: #1e293b; color: #fff; font-size: 18px; font-weight: 700; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="screen">
+  <div class="top">
+    <div class="brand">AEGISTRACK ROVER • PI 5</div>
+    <div class="pills">
+      <span id="connPill" class="pill warn">WS: Connecting</span>
+      <span id="megaPill" class="pill warn">Mega: --</span>
+      <span id="camPill" class="pill">Cam: --</span>
+      <button id="lockBtn" class="pill warn" style="cursor:pointer" onclick="openPin()">Locked</button>
+    </div>
+  </div>
+
+  <div class="face-card">
+    <div class="eyes">
+      <div id="eyeL" class="eye"><div id="pupL" class="pupil"></div></div>
+      <div id="eyeR" class="eye right"><div id="pupR" class="pupil"></div></div>
+    </div>
+    <div id="mouth" class="mouth"></div>
+    <div id="moodTxt" class="mood-txt">READY FOR INSPECTION</div>
+  </div>
+
+  <div class="metrics">
+    <div class="metric"><span>Front / US</span><strong id="mFront">-- / --</strong></div>
+    <div class="metric"><span>MQ Gas</span><strong id="mGas">--</strong></div>
+    <div class="metric"><span>Encoders (L/R)</span><strong id="mEnc">0 / 0</strong></div>
+    <div class="metric"><span>GPS Fix</span><strong id="mGps">Searching</strong></div>
+  </div>
+
+  <div class="controls">
+    <button id="autoBtn" class="btn" onclick="toggleAuto()">AUTO: OFF</button>
+    <button class="btn stop" onclick="sendStop()">EMERGENCY STOP</button>
+    <button id="safeBtn" class="btn safe" onclick="toggleSafety()">SAFETY: ON</button>
+  </div>
+</div>
+
+<div id="pinModal" class="pin-overlay">
+  <div class="pin-box">
+    <h3 style="font-size:16px">Unlock Touch Controls</h3>
+    <div id="pinDots" class="pin-dots">----</div>
+    <div id="pinErr" style="color:#fca5a5;font-size:12px;min-height:16px;margin-bottom:6px"></div>
+    <div class="keypad">
+      <button onclick="tapKey('1')">1</button><button onclick="tapKey('2')">2</button><button onclick="tapKey('3')">3</button>
+      <button onclick="tapKey('4')">4</button><button onclick="tapKey('5')">5</button><button onclick="tapKey('6')">6</button>
+      <button onclick="tapKey('7')">7</button><button onclick="tapKey('8')">8</button><button onclick="tapKey('9')">9</button>
+      <button onclick="tapClear()">CLR</button><button onclick="tapKey('0')">0</button><button onclick="closePin()">HIDE</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let ws = null;
+let autoOn = false;
+let safetyOn = true;
+let locked = true;
+let pinStr = '';
+const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+const wsHost = location.hostname || '127.0.0.1';
+const wsUrl = wsProto + wsHost + ':8765';
+
+function connect() {
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    document.getElementById('connPill').textContent = 'WS: Live';
+    document.getElementById('connPill').className = 'pill ok';
+    ws.send(JSON.stringify({type: 'hello', role: 'mobile'}));
+    const saved = sessionStorage.getItem('rover_pin');
+    if (saved) ws.send(JSON.stringify({type: 'auth', pin: saved}));
+  };
+  ws.onclose = () => {
+    document.getElementById('connPill').textContent = 'WS: Offline';
+    document.getElementById('connPill').className = 'pill warn';
+    setTimeout(connect, 1500);
+  };
+  ws.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'auth_status' || m.type === 'auth_result') {
+        locked = !!m.locked;
+        updateLockBtn();
+        if (!locked) closePin();
+        else if (m.error) document.getElementById('pinErr').textContent = m.error;
+        return;
+      }
+      if (m.type === 'auth_required') { openPin(); return; }
+      if (m.type !== 'telemetry') return;
+      autoOn = !!m.auto_explore;
+      safetyOn = !!m.safety_enabled;
+      updateUi(m);
+    } catch (_) {}
+  };
+}
+
+function updateLockBtn() {
+  const b = document.getElementById('lockBtn');
+  b.textContent = locked ? 'Locked' : 'Unlocked';
+  b.className = 'pill ' + (locked ? 'warn' : 'ok');
+}
+
+function updateUi(m) {
+  const mega = document.getElementById('megaPill');
+  mega.textContent = m.arduino_connected ? 'Mega: Ready' : 'Mega: Offline';
+  mega.className = 'pill ' + (m.arduino_connected ? 'ok' : 'warn');
+
+  const cam = document.getElementById('camPill');
+  cam.textContent = m.cam_available ? 'Cam: Live' : 'Cam: None';
+  cam.className = 'pill ' + (m.cam_available ? 'ok' : '');
+
+  const f = m.min_front_m !== null && m.min_front_m !== undefined ? m.min_front_m.toFixed(2) + 'm' : '--';
+  const u = m.ultra_cm !== null && m.ultra_cm !== undefined ? Math.round(m.ultra_cm) + 'cm' : '--';
+  document.getElementById('mFront').textContent = f + ' / ' + u;
+
+  const gp = m.gas_pct !== null && m.gas_pct !== undefined ? Math.round(m.gas_pct) + '%' : '--';
+  document.getElementById('mGas').textContent = m.gas_alert ? ('ALERT ' + gp) : gp;
+
+  document.getElementById('mEnc').textContent = (m.enc_l || 0) + ' / ' + (m.enc_r || 0);
+  document.getElementById('mGps').textContent = (m.gps_lat && m.gps_lon)
+    ? (m.gps_lat.toFixed(4) + ', ' + m.gps_lon.toFixed(4)) : 'No Fix';
+
+  const aBtn = document.getElementById('autoBtn');
+  aBtn.textContent = 'AUTO: ' + (autoOn ? 'ON' : 'OFF');
+  aBtn.className = 'btn' + (autoOn ? ' auto' : '');
+
+  const sBtn = document.getElementById('safeBtn');
+  sBtn.textContent = 'SAFETY: ' + (safetyOn ? 'ON' : 'OFF');
+  sBtn.className = 'btn' + (safetyOn ? ' safe' : '');
+
+  const eyeL = document.getElementById('eyeL');
+  const eyeR = document.getElementById('eyeR');
+  const mouth = document.getElementById('mouth');
+  const mood = document.getElementById('moodTxt');
+
+  eyeL.className = 'eye';
+  eyeR.className = 'eye right';
+  mouth.className = 'mouth';
+
+  if (m.gas_alert) {
+    eyeL.classList.add('gas'); eyeR.classList.add('gas'); mouth.classList.add('gas');
+    mood.textContent = 'GAS LEAK ALERT! EVACUATE / VENT';
+    mood.style.color = '#fca5a5';
+  } else if (m.safety_stop) {
+    eyeL.classList.add('stop'); eyeR.classList.add('stop'); mouth.classList.add('warn');
+    mood.textContent = 'SAFETY BRAKE ACTIVE (' + (m.safety_reason || 'OBSTACLE') + ')';
+    mood.style.color = '#fbbf24';
+  } else if (autoOn) {
+    eyeL.classList.add('scan'); eyeR.classList.add('scan');
+    mood.textContent = 'AUTONOMOUS SLAM PATROL ACTIVE';
+    mood.style.color = '#6ee7b7';
+  } else {
+    mood.textContent = 'READY FOR INSPECTION';
+    mood.style.color = '#94a3b8';
+  }
+}
+
+setInterval(() => {
+  const eL = document.getElementById('eyeL');
+  const eR = document.getElementById('eyeR');
+  if (!eL.classList.contains('gas') && !eL.classList.contains('stop')) {
+    eL.classList.add('blink'); eR.classList.add('blink');
+    setTimeout(() => { eL.classList.remove('blink'); eR.classList.remove('blink'); }, 150);
+  }
+}, 4200);
+
+function sendStop() { if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'stop'})); }
+function toggleAuto() {
+  if (locked) { openPin(); return; }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'auto', enabled: !autoOn}));
+}
+function toggleSafety() {
+  if (locked) { openPin(); return; }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type: 'safety', enabled: !safetyOn}));
+}
+function openPin() { pinStr = ''; renderPin(); document.getElementById('pinModal').style.display = 'flex'; }
+function closePin() { document.getElementById('pinModal').style.display = 'none'; }
+function renderPin() { document.getElementById('pinDots').textContent = '*'.repeat(pinStr.length).padEnd(4, '-'); }
+function tapClear() { pinStr = ''; renderPin(); document.getElementById('pinErr').textContent = ''; }
+function tapKey(d) {
+  if (pinStr.length >= 4) return;
+  pinStr += d; renderPin();
+  if (pinStr.length === 4 && ws && ws.readyState === 1) {
+    sessionStorage.setItem('rover_pin', pinStr);
+    ws.send(JSON.stringify({type: 'auth', pin: pinStr}));
+  }
+}
+connect();
+</script>
+</body>
+</html>

@@ -52,6 +52,7 @@
     <span id="ultraPill" class="pill">US: --</span>
     <span id="imuPill" class="pill">IMU: --</span>
     <span id="gasPill" class="pill">Gas: --</span>
+    <span id="gpsPill" class="pill">GPS: --</span>
     <span id="loraPill" class="pill">LoRa: Standby</span>
   </div>
 </header>
@@ -378,6 +379,15 @@ setInterval(async () => {
     } else {
       gPill.textContent = 'Gas: --';
       gPill.className = 'pill';
+    }
+
+    const gpsPill = document.getElementById('gpsPill');
+    if (s.gps_lat !== null && s.gps_lat !== undefined && s.gps_lon !== null && s.gps_lon !== undefined) {
+      gpsPill.textContent = `GPS: ${Number(s.gps_lat).toFixed(4)}, ${Number(s.gps_lon).toFixed(4)}`;
+      gpsPill.className = 'pill ok';
+    } else {
+      gpsPill.textContent = 'GPS: No Fix';
+      gpsPill.className = 'pill';
     }
 
     const lPill = document.getElementById('loraPill');

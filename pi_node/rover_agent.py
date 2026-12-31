@@ -190,7 +190,7 @@ def detect_ports(
 
 
 class ArduinoBridge:
-    """Thread-safe serial bridge to Arduino Mega (motors + HC-SR04 + MPU-6050 + MQ-2)."""
+    """Thread-safe serial bridge to Arduino Mega (motors + encoders + HC-SR04 + MPU-6050 + MQ-2 + GPS + GSM)."""
 
     def __init__(self, port: Optional[str], baudrate: int = 115200, simulate: bool = False) -> None:
         self.port = port
@@ -205,6 +205,10 @@ class ArduinoBridge:
         self.imu_yaw_deg: Optional[float] = None
         self.gas_raw: Optional[int] = None
         self.gas_pct: Optional[float] = None
+        self.enc_total_l: int = 0
+        self.enc_total_r: int = 0
+        self.gps_lat: Optional[float] = None
+        self.gps_lon: Optional[float] = None
         self.last_sensor_ts = 0.0
         self._rx_buf = ""
 
@@ -215,6 +219,8 @@ class ArduinoBridge:
             self.imu_yaw_deg = 0.0
             self.gas_raw = 145
             self.gas_pct = 14.2
+            self.gps_lat = 18.52043
+            self.gps_lon = 73.85674
             log.info("ArduinoBridge running in SIMULATE mode.")
             return True
         if not self.port:
@@ -271,7 +277,38 @@ class ArduinoBridge:
                 self.gas_pct = round(raw_g / 1023.0 * 100.0, 1)
             except ValueError:
                 pass
+        if len(parts) >= 6:
+            try:
+                self.enc_total_l += int(parts[4].strip())
+                self.enc_total_r += int(parts[5].strip())
+            except ValueError:
+                pass
+        if len(parts) >= 8:
+            lat_s = parts[6].strip().upper()
+            lon_s = parts[7].strip().upper()
+            if lat_s != "NA" and lon_s != "NA":
+                try:
+                    self.gps_lat = round(float(lat_s), 6)
+                    self.gps_lon = round(float(lon_s), 6)
+                except ValueError:
+                    pass
         self.last_sensor_ts = time.time()
+
+    def send_sms(self, phone: str, message: str) -> bool:
+        clean_phone = re.sub(r"[^0-9+]", "", (phone or "").strip())
+        clean_msg = re.sub(r"[\r\n,]+", " ", (message or "").strip())[:140]
+        if len(clean_phone) < 7 or not clean_msg:
+            return False
+        if self.simulate:
+            log.info("SIMULATED GSM SMS to %s: %s", clean_phone, clean_msg)
+            return True
+        if self._ser and self.connected:
+            try:
+                self._ser.write(f"SMS,{clean_phone},{clean_msg}\n".encode("ascii", errors="ignore"))
+                return True
+            except Exception as exc:
+                log.warning("GSM SMS send error: %s", exc)
+        return False
 
     def poll_sensors(self) -> None:
         """Non-blocking read of pending SENS,<ultra_cm>,<yaw_deg>,<gas_raw> lines from Mega."""
@@ -450,6 +487,7 @@ class RoverAgent:
         safety_stop_m: float = 0.42,
         ultra_stop_cm: float = 30.0,
         gas_threshold: int = 420,
+        gsm_phone: str = "",
         arduino_port_override: Optional[str] = None,
         lidar_port_override: Optional[str] = None,
         lora_port_override: Optional[str] = None,
@@ -462,6 +500,8 @@ class RoverAgent:
         self.safety_stop_m = safety_stop_m
         self.ultra_stop_cm = ultra_stop_cm
         self.gas_threshold = max(50, min(1023, int(gas_threshold)))
+        self.gsm_phone = (gsm_phone or "").strip()
+        self._last_gsm_alert_ts = 0.0
         self.arduino_port_override = arduino_port_override
         self.lidar_port_override = lidar_port_override
         self.lora_port_override = lora_port_override
@@ -756,6 +796,11 @@ class RoverAgent:
                     raw_cam = str(msg.get("url", "")).strip()
                     if is_safe_lan_cam_url(raw_cam) and hasattr(self, "cam_proxy") and self.cam_proxy is not None:
                         self.cam_proxy.set_url(raw_cam)
+                elif mtype == "gsm_sms":
+                    phone = str(msg.get("phone", self.gsm_phone)).strip()
+                    text = str(msg.get("msg", "")).strip()
+                    if phone and text:
+                        self.arduino.send_sms(phone, text)
         except websockets.ConnectionClosed:
             pass
         finally:
@@ -835,8 +880,20 @@ class RoverAgent:
                 wifi_clients=len(self.clients),
             )
 
+            if self.simulate:
+                l_cmd, r_cmd = self.arduino.last_cmd
+                self.arduino.enc_total_l += int(round((l_cmd / 255.0) * 80))
+                self.arduino.enc_total_r += int(round((r_cmd / 255.0) * 80))
+
+            gas_alert_now = bool(self.arduino.gas_raw is not None and self.arduino.gas_raw >= self.gas_threshold)
+            if gas_alert_now and self.gsm_phone and (time.time() - self._last_gsm_alert_ts) > 60.0:
+                self._last_gsm_alert_ts = time.time()
+                pct_val = self.arduino.gas_pct if self.arduino.gas_pct is not None else 0.0
+                self.arduino.send_sms(self.gsm_phone, f"AEGISTRACK GAS ALERT! Level {pct_val:.1f}% (ADC {self.arduino.gas_raw})")
+
             if self.clients:
                 self._telemetry_tick += 1
+                cam_p = getattr(self, "cam_proxy", None)
                 base_payload = {
                     "type": "telemetry",
                     "ts": time.time(),
@@ -850,13 +907,17 @@ class RoverAgent:
                     "stop_seq": self.stop_seq,
                     "pin_required": bool(self.control_pin),
                     "remote_url": self.remote_url,
-                    "cam_available": bool(getattr(self, "cam_proxy", None) and self.cam_proxy.base_url),
+                    "cam_available": bool(cam_p and cam_p.has_camera),
                     "min_front_m": round(front_dist, 3) if front_dist is not None else None,
                     "ultra_cm": self.arduino.ultra_cm,
                     "imu_yaw_deg": self.arduino.imu_yaw_deg,
                     "gas_raw": self.arduino.gas_raw,
                     "gas_pct": self.arduino.gas_pct,
-                    "gas_alert": bool(self.arduino.gas_raw is not None and self.arduino.gas_raw >= self.gas_threshold),
+                    "gas_alert": gas_alert_now,
+                    "enc_l": self.arduino.enc_total_l,
+                    "enc_r": self.arduino.enc_total_r,
+                    "gps_lat": self.arduino.gps_lat,
+                    "gps_lon": self.arduino.gps_lon,
                 }
                 station_data: Optional[str] = None
                 mobile_data: Optional[str] = None
@@ -902,7 +963,7 @@ class RoverAgent:
 
 
 class LanCameraProxy:
-    """Auto-discovers local LAN IP Webcam (:8080/shot.jpg) and caches snapshots for tunnel/HTTP clients."""
+    """Streams local Pi 5 CSI (picamera2) / USB webcam first, or falls back to LAN IP Webcam (:8080/shot.jpg)."""
 
     def __init__(self, explicit_base: str = "") -> None:
         self.base_url = explicit_base.rstrip("/")
@@ -912,6 +973,85 @@ class LanCameraProxy:
         self._fail_count = 0
         self._cache_ts = 0.0
         self._cache_bytes = b""
+        self._local_bytes = b""
+        self._local_ts = 0.0
+        self._local_kind = ""
+        self._local_stop = False
+
+    @property
+    def has_camera(self) -> bool:
+        return bool(self._local_kind and (time.time() - self._local_ts) < 5.0) or bool(self.base_url)
+
+    def start_local_camera(self) -> None:
+        threading.Thread(target=self._local_cam_loop, daemon=True).start()
+
+    def _local_cam_loop(self) -> None:
+        # 1. Try Raspberry Pi 5 / Pi CSI camera via picamera2 first
+        try:
+            import io
+            from picamera2 import Picamera2  # type: ignore
+
+            picam = Picamera2()
+            picam.configure(picam.create_preview_configuration(main={"size": (640, 480), "format": "RGB888"}))
+            picam.start()
+            self._local_kind = "picamera2"
+            log.info("Local Pi CSI Camera active via picamera2 (640x480).")
+            try:
+                import cv2  # type: ignore
+
+                while not self._local_stop:
+                    arr = picam.capture_array()
+                    ok, buf = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                    if ok:
+                        self._local_bytes = buf.tobytes()
+                        self._local_ts = time.time()
+                    time.sleep(0.06)
+            except ImportError:
+                from PIL import Image  # type: ignore
+
+                while not self._local_stop:
+                    arr = picam.capture_array()
+                    bio = io.BytesIO()
+                    Image.fromarray(arr).save(bio, format="JPEG", quality=78)
+                    self._local_bytes = bio.getvalue()
+                    self._local_ts = time.time()
+                    time.sleep(0.06)
+            finally:
+                picam.stop()
+            return
+        except Exception:
+            pass
+
+        # 2. Fallback to USB V4L2 Webcam (/dev/video0..3) via OpenCV
+        try:
+            import cv2  # type: ignore
+
+            cap = None
+            for idx in (0, 1, 2, 8):
+                cand = cv2.VideoCapture(idx)
+                if cand is not None and cand.isOpened():
+                    ok, frame = cand.read()
+                    if ok and frame is not None:
+                        cap = cand
+                        self._local_kind = f"usb:{idx}"
+                        log.info("Local USB Webcam active on /dev/video%d.", idx)
+                        break
+                if cand is not None:
+                    cand.release()
+            if cap is not None:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                while not self._local_stop:
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                        if enc_ok:
+                            self._local_bytes = buf.tobytes()
+                            self._local_ts = time.time()
+                    time.sleep(0.06)
+                cap.release()
+        except Exception:
+            pass
 
     def set_url(self, url: str) -> None:
         if not is_safe_lan_cam_url(url):
@@ -1033,6 +1173,8 @@ class LanCameraProxy:
 
     def fetch_shot(self) -> Optional[bytes]:
         now = time.time()
+        if self._local_bytes and (now - self._local_ts) < 2.0:
+            return self._local_bytes
         if self._cache_bytes and (now - self._cache_ts) < 0.08:
             return self._cache_bytes
         if not self.base_url:
@@ -1192,6 +1334,8 @@ _STATIC_MIME = {
 _STATIC_ALLOWLIST = {
     "/": "index.html",
     "/index.html": "index.html",
+    "/face": "face.html",
+    "/face.html": "face.html",
     "/manifest.webmanifest": "manifest.webmanifest",
     "/icon.svg": "icon.svg",
     "/sw.js": "sw.js",
@@ -1246,7 +1390,7 @@ async def build_http_response(
         }
         if authed:
             payload["remote_url"] = agent.remote_url
-            payload["cam_available"] = bool(cam_proxy.base_url)
+            payload["cam_available"] = bool(cam_proxy.has_camera)
         body = json.dumps(payload).encode("utf-8")
         return 200, {**base_headers, "Content-Type": "application/json; charset=utf-8"}, body
 
@@ -1337,7 +1481,7 @@ class _MobileAppHandler(SimpleHTTPRequestHandler):
             }
             if authed:
                 payload["remote_url"] = self.agent_ref.remote_url
-                payload["cam_available"] = bool(self.cam_proxy_ref and self.cam_proxy_ref.base_url)
+                payload["cam_available"] = bool(self.cam_proxy_ref and self.cam_proxy_ref.has_camera)
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1446,6 +1590,7 @@ async def main_async(args: argparse.Namespace) -> None:
         safety_stop_m=args.safety_stop,
         ultra_stop_cm=args.ultra_stop_cm,
         gas_threshold=args.gas_threshold,
+        gsm_phone=args.gsm_phone,
         arduino_port_override=args.arduino_port,
         lidar_port_override=args.lidar_port,
         lora_port_override=args.lora_port,
@@ -1454,6 +1599,7 @@ async def main_async(args: argparse.Namespace) -> None:
     )
     agent.cam_proxy = cam_proxy  # type: ignore[attr-defined]
     if not args.simulate:
+        cam_proxy.start_local_camera()
         threading.Thread(target=cam_proxy.quick_discover, daemon=True).start()
     http_srv = start_mobile_app_server(args.http_port, agent=agent, cam_proxy=cam_proxy)
 
@@ -1531,6 +1677,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--safety-stop", type=float, default=0.42, help="Front LiDAR safety stop (meters)")
     parser.add_argument("--ultra-stop-cm", type=float, default=30.0, help="Front HC-SR04 safety stop (cm)")
     parser.add_argument("--gas-threshold", type=int, default=420, help="MQ-2 ADC threshold (0..1023) for gas alert")
+    parser.add_argument("--gsm-phone", type=str, default="", help="Optional emergency phone for GSM SMS gas alerts")
     parser.add_argument("--min-range", type=float, default=0.14, help="Ignore LiDAR hits closer than this (meters)")
     parser.add_argument("--lidar-offset-deg", type=float, default=180.0, help="Rotate LiDAR 0-deg heading offset")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated LiDAR/Arduino")

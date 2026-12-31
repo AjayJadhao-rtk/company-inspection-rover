@@ -210,6 +210,10 @@ class RoverStationState:
         self.gas_raw: Optional[int] = 145 if simulate else None
         self.gas_pct: Optional[float] = 14.2 if simulate else None
         self.gas_alert: bool = False
+        self.enc_l: int = 0
+        self.enc_r: int = 0
+        self.gps_lat: Optional[float] = 18.52043 if simulate else None
+        self.gps_lon: Optional[float] = 73.85674 if simulate else None
         self.lora_connected = False
         self.last_motors: Tuple[int, int] = (0, 0)
         self.target_motors: Tuple[int, int] = (0, 0)
@@ -469,6 +473,8 @@ class RoverStationState:
             right_pwm=right,
             timestamp=ts,
             imu_yaw_deg=self.imu_yaw_deg,
+            enc_l=self.enc_l,
+            enc_r=self.enc_r,
         )
 
         is_moving = abs(left) >= 15 or abs(right) >= 15
@@ -674,6 +680,10 @@ class RoverStationState:
                         self.gas_raw = msg.get("gas_raw", None)
                         self.gas_pct = msg.get("gas_pct", None)
                         self.gas_alert = bool(msg.get("gas_alert", False))
+                        self.enc_l = int(msg.get("enc_l", self.enc_l) or 0)
+                        self.enc_r = int(msg.get("enc_r", self.enc_r) or 0)
+                        self.gps_lat = msg.get("gps_lat", self.gps_lat)
+                        self.gps_lon = msg.get("gps_lon", self.gps_lon)
                         if self.gas_alert and self.gas_raw is not None:
                             gpct = float(self.gas_pct) if self.gas_pct is not None else round(int(self.gas_raw) / 1023.0 * 100.0, 1)
                             self.inspector.log_gas_alert(gpct, int(self.gas_raw))
@@ -847,6 +857,10 @@ def api_status(request: Request) -> JSONResponse:
             "gas_raw": None,
             "gas_pct": None,
             "gas_alert": False,
+            "enc_l": 0,
+            "enc_r": 0,
+            "gps_lat": None,
+            "gps_lon": None,
             "auto_explore": state.auto_explore,
             "patrol_active": state.patrol_active,
             "motors": [0, 0],
@@ -889,6 +903,10 @@ def api_status(request: Request) -> JSONResponse:
         "gas_raw": int(state.gas_raw) if state.gas_raw is not None else None,
         "gas_pct": round(float(state.gas_pct), 1) if state.gas_pct is not None else None,
         "gas_alert": bool(state.gas_alert),
+        "enc_l": state.enc_l,
+        "enc_r": state.enc_r,
+        "gps_lat": state.gps_lat,
+        "gps_lon": state.gps_lon,
         "lora_connected": state.lora_connected,
         "lora_gw_connected": state.lora_gw.connected,
         "lora_rssi_dbm": state.lora_gw.rssi_dbm,

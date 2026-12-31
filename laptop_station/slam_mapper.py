@@ -49,6 +49,9 @@ class OccupancyGridSLAM:
         self.scan_count = 0
         self._last_scan_ts: Optional[float] = None
         self._last_imu_yaw_rad: Optional[float] = None
+        self._last_enc_l: Optional[int] = None
+        self._last_enc_r: Optional[int] = None
+        self.ticks_per_meter: float = 1850.0  # Calibrated quadrature ticks per meter for 12V encoder motors
 
         # Anchor rendering viewport to fixed 12m x 12m window centered at (0,0) so map stays steady on screen
         init_side = min(self.size_cells, int(round(12.0 / self.resolution)))
@@ -69,6 +72,8 @@ class OccupancyGridSLAM:
             self.scan_count = 0
             self._last_scan_ts = None
             self._last_imu_yaw_rad = None
+            self._last_enc_l = None
+            self._last_enc_r = None
             init_side = min(self.size_cells, int(round(12.0 / self.resolution)))
             self._view_x0 = max(0, self.origin_cell - init_side // 2)
             self._view_y0 = max(0, self.origin_cell - init_side // 2)
@@ -100,6 +105,8 @@ class OccupancyGridSLAM:
         right_pwm: int,
         dt: float,
         imu_yaw_deg: Optional[float] = None,
+        enc_l: Optional[int] = None,
+        enc_r: Optional[int] = None,
     ) -> Pose2D:
         dt = max(0.0, min(dt, 0.5))
         dtheta_imu: Optional[float] = None
@@ -111,6 +118,30 @@ class OccupancyGridSLAM:
                     math.cos(yaw_rad - self._last_imu_yaw_rad),
                 )
             self._last_imu_yaw_rad = yaw_rad
+
+        # Prefer real 12V quadrature encoder odometry when encoder ticks are active
+        if enc_l is not None and enc_r is not None and (enc_l != 0 or enc_r != 0):
+            if self._last_enc_l is None or self._last_enc_r is None:
+                self._last_enc_l = enc_l
+                self._last_enc_r = enc_r
+                return Pose2D(self.pose.x, self.pose.y, self.pose.theta + (dtheta_imu or 0.0))
+            dl_ticks = enc_l - self._last_enc_l
+            dr_ticks = enc_r - self._last_enc_r
+            self._last_enc_l = enc_l
+            self._last_enc_r = enc_r
+            # Guard against Arduino reboot/Z reset causing huge jump
+            if abs(dl_ticks) > 3000 or abs(dr_ticks) > 3000:
+                return Pose2D(self.pose.x, self.pose.y, self.pose.theta + (dtheta_imu or 0.0))
+            dist_l = dl_ticks / self.ticks_per_meter
+            dist_r = dr_ticks / self.ticks_per_meter
+            ds = 0.5 * (dist_l + dist_r)
+            dtheta = dtheta_imu if dtheta_imu is not None else ((dist_r - dist_l) / 0.24)
+            theta_mid = self.pose.theta + 0.5 * dtheta
+            return Pose2D(
+                x=self.pose.x + ds * math.cos(theta_mid),
+                y=self.pose.y + ds * math.sin(theta_mid),
+                theta=self.pose.theta + dtheta,
+            )
 
         if abs(left_pwm) < 15 and abs(right_pwm) < 15:
             dtheta_only = dtheta_imu if dtheta_imu is not None else 0.0
@@ -250,6 +281,8 @@ class OccupancyGridSLAM:
         right_pwm: int = 0,
         timestamp: Optional[float] = None,
         imu_yaw_deg: Optional[float] = None,
+        enc_l: Optional[int] = None,
+        enc_r: Optional[int] = None,
     ) -> Pose2D:
         if not angles or not ranges:
             return self.get_pose()
@@ -272,7 +305,14 @@ class OccupancyGridSLAM:
             )
             self._last_scan_ts = timestamp
 
-            prior = self._predict_motion(left_pwm, right_pwm, dt, imu_yaw_deg=imu_yaw_deg)
+            prior = self._predict_motion(
+                left_pwm,
+                right_pwm,
+                dt,
+                imu_yaw_deg=imu_yaw_deg,
+                enc_l=enc_l,
+                enc_r=enc_r,
+            )
             pose = self._match_scan(prior, a_arr, r_arr, is_moving=is_moving)
             actually_moved = (
                 math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) > 0.005
